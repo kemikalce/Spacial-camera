@@ -1,0 +1,234 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no">
+  <meta name="theme-color" content="#090d18">
+  <title>AI Spatial Camera — Prototype 0.1</title>
+  <style>
+    * { box-sizing: border-box; }
+    html, body { margin: 0; width: 100%; height: 100%; overflow: hidden; background: #090d18; color: white; font-family: system-ui, sans-serif; }
+    #camera { position: fixed; inset: 0; width: 100%; height: 100%; object-fit: cover; background: #101827; }
+    #stage { position: fixed; inset: 0; width: 100%; height: 100%; display: block; touch-action: none; }
+    .top { position: fixed; top: 0; left: 0; right: 0; padding: 14px 14px 34px; background: linear-gradient(#070b14d9, transparent); pointer-events: none; }
+    h1 { margin: 0; font-size: 17px; letter-spacing: .3px; }
+    #status { margin-top: 5px; font-size: 12px; color: #c5d4e8; }
+    .panel { position: fixed; left: 12px; right: 12px; bottom: 14px; padding: 12px; border: 1px solid #ffffff30; border-radius: 17px; background: #0b1222e8; backdrop-filter: blur(12px); }
+    .row { display: flex; gap: 8px; margin-top: 8px; }
+    button, input { min-height: 43px; border-radius: 11px; border: 1px solid #ffffff35; color: white; background: #1c2a42; font-size: 14px; }
+    button { padding: 0 12px; flex: 1; font-weight: 600; }
+    button.primary { background: #2563eb; border-color: #5790ff; }
+    input { width: 100%; padding: 0 12px; background: #111c30; }
+    .hint { color: #c5d4e8; font-size: 11px; line-height: 1.4; margin-top: 8px; }
+    #start { position: fixed; inset: 0; display: grid; place-items: center; background: #090d18d9; padding: 25px; }
+    #startCard { max-width: 340px; padding: 22px; border-radius: 18px; background: #111c30; border: 1px solid #ffffff35; text-align: center; }
+    #startCard p { color: #c5d4e8; font-size: 13px; line-height: 1.5; }
+    #startButton { width: 100%; }
+    .small { font-size: 10px; color: #9fb0c8; }
+  </style>
+</head>
+<body>
+  <video id="camera" autoplay playsinline muted></video>
+  <canvas id="stage"></canvas>
+
+  <div class="top">
+    <h1>AI SPATIAL CAMERA <span style="color:#60a5fa">v0.1</span></h1>
+    <div id="status">Camera not started</div>
+  </div>
+
+  <div class="panel">
+    <input id="prompt" placeholder="Try: create a blue sphere or a cube">
+    <div class="row">
+      <button id="create" class="primary">Create object</button>
+      <button id="rotate">Rotate: OFF</button>
+    </div>
+    <div class="row">
+      <button id="cube">Cube</button>
+      <button id="sphere">Sphere</button>
+      <button id="reset">Reset</button>
+    </div>
+    <div class="hint">Tap an object to select it. Drag it with one finger. Use the buttons to create and rotate objects.</div>
+    <div class="small">Prototype 0.1 · Camera overlay + touch interaction · Not yet world-anchored AR</div>
+  </div>
+
+  <div id="start">
+    <div id="startCard">
+      <h2>Start the camera</h2>
+      <p>This prototype uses your rear camera as the background and renders interactive 3D objects over it. Allow camera access when your browser asks.</p>
+      <button id="startButton" class="primary">Start camera</button>
+      <p class="small">Use a well-lit room. Internet is needed to load the 3D library.</p>
+    </div>
+  </div>
+
+  <script type="importmap">
+    {
+      "imports": {
+        "three": "https://cdn.jsdelivr.net/npm/three@0.170.0/build/three.module.js"
+      }
+    }
+  </script>
+  <script type="module">
+    import * as THREE from "three";
+
+    const video = document.getElementById("camera");
+    const canvas = document.getElementById("stage");
+    const status = document.getElementById("status");
+    const startOverlay = document.getElementById("start");
+    const startButton = document.getElementById("startButton");
+
+    const renderer = new THREE.WebGLRenderer({ canvas, alpha: true, antialias: true });
+    renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 1.5));
+    renderer.setSize(window.innerWidth, window.innerHeight);
+    renderer.outputColorSpace = THREE.SRGBColorSpace;
+
+    const scene = new THREE.Scene();
+    const camera = new THREE.PerspectiveCamera(50, window.innerWidth / window.innerHeight, 0.1, 100);
+    camera.position.set(0, 0, 6);
+
+    scene.add(new THREE.HemisphereLight(0xffffff, 0x334466, 2));
+    const light = new THREE.DirectionalLight(0xffffff, 2.2);
+    light.position.set(3, 5, 6);
+    scene.add(light);
+
+    const objects = [];
+    let selected = null;
+    let rotating = false;
+    let dragging = false;
+    const raycaster = new THREE.Raycaster();
+    const pointer = new THREE.Vector2();
+    const dragPlane = new THREE.Plane(new THREE.Vector3(0, 0, 1), 0);
+    const dragPoint = new THREE.Vector3();
+    const dragOffset = new THREE.Vector3();
+
+    function setStatus(message) { status.textContent = message; }
+
+    function addObject(kind, color = 0x38a5ff) {
+      const material = new THREE.MeshStandardMaterial({
+        color, roughness: 0.28, metalness: 0.12,
+        emissive: color, emissiveIntensity: 0.08
+      });
+      let geometry;
+      if (kind === "sphere") geometry = new THREE.SphereGeometry(0.62, 32, 24);
+      else geometry = new THREE.BoxGeometry(1.05, 1.05, 1.05);
+
+      const mesh = new THREE.Mesh(geometry, material);
+      mesh.position.set(0, 0, 0);
+      mesh.userData.kind = kind;
+      scene.add(mesh);
+      objects.push(mesh);
+      selectObject(mesh);
+      setStatus(kind + " created. Drag it to move.");
+    }
+
+    function selectObject(mesh) {
+      if (selected) selected.scale.setScalar(1);
+      selected = mesh;
+      if (selected) selected.scale.setScalar(1.08);
+    }
+
+    function pointerToNDC(event) {
+      const rect = canvas.getBoundingClientRect();
+      pointer.x = ((event.clientX - rect.left) / rect.width) * 2 - 1;
+      pointer.y = -((event.clientY - rect.top) / rect.height) * 2 + 1;
+    }
+
+    function getPointOnPlane(event) {
+      pointerToNDC(event);
+      raycaster.setFromCamera(pointer, camera);
+      raycaster.ray.intersectPlane(dragPlane, dragPoint);
+      return dragPoint.clone();
+    }
+
+    canvas.addEventListener("pointerdown", (event) => {
+      if (!objects.length) return;
+      pointerToNDC(event);
+      raycaster.setFromCamera(pointer, camera);
+      const hits = raycaster.intersectObjects(objects, false);
+      if (hits.length) {
+        selectObject(hits[0].object);
+        const point = getPointOnPlane(event);
+        dragOffset.copy(selected.position).sub(point);
+        dragging = true;
+        canvas.setPointerCapture(event.pointerId);
+        setStatus("Object selected. Move your finger to drag it.");
+      } else {
+        selectObject(null);
+      }
+    });
+
+    canvas.addEventListener("pointermove", (event) => {
+      if (!dragging || !selected) return;
+      const point = getPointOnPlane(event);
+      selected.position.copy(point.add(dragOffset));
+    });
+
+    function stopDrag() { dragging = false; }
+    canvas.addEventListener("pointerup", stopDrag);
+    canvas.addEventListener("pointercancel", stopDrag);
+
+    document.getElementById("cube").addEventListener("click", () => addObject("cube"));
+    document.getElementById("sphere").addEventListener("click", () => addObject("sphere"));
+    document.getElementById("create").addEventListener("click", () => {
+      const text = document.getElementById("prompt").value.toLowerCase();
+      if (text.includes("sphere") || text.includes("ball") || text.includes("planet")) {
+        addObject("sphere", text.includes("red") ? 0xff5555 : text.includes("green") ? 0x35d07f : 0x38a5ff);
+      } else {
+        addObject("cube", text.includes("red") ? 0xff5555 : text.includes("green") ? 0x35d07f : 0x38a5ff);
+      }
+      if (text.trim()) setStatus("Prototype interpreted your prompt as a basic shape. AI generation comes later.");
+    });
+    document.getElementById("rotate").addEventListener("click", (event) => {
+      rotating = !rotating;
+      event.currentTarget.textContent = "Rotate: " + (rotating ? "ON" : "OFF");
+    });
+    document.getElementById("reset").addEventListener("click", () => {
+      for (const obj of objects) {
+        scene.remove(obj);
+        obj.geometry.dispose();
+        obj.material.dispose();
+      }
+      objects.length = 0;
+      selected = null;
+      setStatus("Scene reset. Create a new object.");
+    });
+
+    startButton.addEventListener("click", async () => {
+      try {
+        if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
+          throw new Error("Camera access requires a secure HTTPS website in a supported browser.");
+        }
+        const stream = await navigator.mediaDevices.getUserMedia({
+          audio: false,
+          video: { facingMode: { ideal: "environment" }, width: { ideal: 1280 }, height: { ideal: 720 } }
+        });
+        video.srcObject = stream;
+        await video.play();
+        startOverlay.style.display = "none";
+        setStatus("Camera running. Add a cube or sphere.");
+        addObject("cube");
+      } catch (error) {
+        setStatus("Camera error: " + error.message);
+        alert("Could not start camera. Check browser camera permission and make sure this page uses HTTPS. Details: " + error.message);
+      }
+    });
+
+    function resize() {
+      camera.aspect = window.innerWidth / window.innerHeight;
+      camera.updateProjectionMatrix();
+      renderer.setSize(window.innerWidth, window.innerHeight);
+      renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 1.5));
+    }
+    window.addEventListener("resize", resize);
+
+    function animate() {
+      requestAnimationFrame(animate);
+      if (rotating && selected && !dragging) {
+        selected.rotation.y += 0.012;
+        selected.rotation.x += 0.004;
+      }
+      renderer.render(scene, camera);
+    }
+    animate();
+  </script>
+</body>
+</html>
