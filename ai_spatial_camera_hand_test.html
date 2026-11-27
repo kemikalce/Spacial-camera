@@ -1,0 +1,155 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no">
+<title>AI Spatial Camera — Hand Tracking Test</title>
+<style>
+  *{box-sizing:border-box}
+  body{margin:0;background:#07111f;color:#eef5ff;font-family:system-ui,Arial,sans-serif}
+  header{padding:14px 16px;background:#101e31}
+  h1{font-size:18px;margin:0 0 4px}
+  p{font-size:13px;line-height:1.4;margin:4px 0;color:#b9c9dc}
+  #stage{position:relative;width:100vw;max-width:720px;margin:auto;background:#000;overflow:hidden}
+  video,canvas{display:block;width:100%;height:auto;transform:scaleX(-1)}
+  canvas{position:absolute;inset:0}
+  #status{padding:12px 16px;font-size:14px}
+  .good{color:#7ee0a1}.bad{color:#ffb1a8}
+  button{margin:4px 0 0;padding:11px 16px;border:0;border-radius:10px;background:#2d77d5;color:white;font-weight:600;font-size:15px}
+  #hint{padding:0 16px 18px}
+</style>
+</head>
+<body>
+<header>
+  <h1>AI Spatial Camera — Hand Tracking Test</h1>
+  <p>Stage 1: detect a hand and display its 21 tracking points. This test does not change your working v0.1 page.</p>
+</header>
+<div id="stage">
+  <video id="video" playsinline autoplay muted></video>
+  <canvas id="overlay"></canvas>
+</div>
+<div id="status">Loading hand-tracking model…</div>
+<div id="hint">
+  <p>When the camera starts, hold one hand in view with your palm facing the camera. Move it slowly left, right, closer and farther away.</p>
+  <button id="start" hidden>Start camera</button>
+  <p id="detail">Internet access is required to load MediaPipe and its hand model the first time.</p>
+</div>
+<script type="module">
+import { FilesetResolver, HandLandmarker } from
+  "https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14";
+
+const video = document.getElementById("video");
+const canvas = document.getElementById("overlay");
+const ctx = canvas.getContext("2d");
+const statusEl = document.getElementById("status");
+const detailEl = document.getElementById("detail");
+const startBtn = document.getElementById("start");
+let landmarker = null;
+let running = false;
+let lastVideoTime = -1;
+
+const connections = [
+  [0,1],[1,2],[2,3],[3,4],
+  [0,5],[5,6],[6,7],[7,8],
+  [5,9],[9,10],[10,11],[11,12],
+  [9,13],[13,14],[14,15],[15,16],
+  [13,17],[17,18],[18,19],[19,20],[0,17]
+];
+
+function setStatus(message, good=false) {
+  statusEl.textContent = message;
+  statusEl.className = good ? "good" : "";
+}
+
+async function setupModel() {
+  setStatus("Loading MediaPipe hand model…");
+  const vision = await FilesetResolver.forVisionTasks(
+    "https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14/wasm"
+  );
+  try {
+    landmarker = await HandLandmarker.createFromOptions(vision, {
+      baseOptions: {
+        modelAssetPath: "https://storage.googleapis.com/mediapipe-models/hand_landmarker/hand_landmarker/float16/1/hand_landmarker.task",
+        delegate: "GPU"
+      },
+      runningMode: "VIDEO",
+      numHands: 1
+    });
+  } catch (gpuError) {
+    landmarker = await HandLandmarker.createFromOptions(vision, {
+      baseOptions: {
+        modelAssetPath: "https://storage.googleapis.com/mediapipe-models/hand_landmarker/hand_landmarker/float16/1/hand_landmarker.task"
+      },
+      runningMode: "VIDEO",
+      numHands: 1
+    });
+  }
+  setStatus("Hand model ready. Start the camera.", true);
+  startBtn.hidden = false;
+}
+
+async function startCamera() {
+  try {
+    const stream = await navigator.mediaDevices.getUserMedia({
+      audio: false,
+      video: { facingMode: "user", width: {ideal: 640}, height: {ideal: 480} }
+    });
+    video.srcObject = stream;
+    await video.play();
+    canvas.width = video.videoWidth;
+    canvas.height = video.videoHeight;
+    running = true;
+    startBtn.hidden = true;
+    setStatus("Camera running. Show one hand.", true);
+    requestAnimationFrame(loop);
+  } catch (e) {
+    setStatus("Camera could not start: " + e.message);
+    detailEl.textContent = "Open this page in Chrome using your HTTPS GitHub Pages address, then allow camera access.";
+    startBtn.hidden = false;
+  }
+}
+
+function drawResults(results) {
+  ctx.clearRect(0, 0, canvas.width, canvas.height);
+  const hands = results.landmarks || [];
+  if (!hands.length) {
+    setStatus("Camera running — no hand detected yet.", true);
+    return;
+  }
+  hands.forEach((points) => {
+    ctx.lineWidth = Math.max(2, canvas.width / 240);
+    ctx.strokeStyle = "#55e6a5";
+    connections.forEach(([a,b]) => {
+      ctx.beginPath();
+      ctx.moveTo(points[a].x * canvas.width, points[a].y * canvas.height);
+      ctx.lineTo(points[b].x * canvas.width, points[b].y * canvas.height);
+      ctx.stroke();
+    });
+    points.forEach((pt, i) => {
+      ctx.beginPath();
+      ctx.arc(pt.x * canvas.width, pt.y * canvas.height, Math.max(3, canvas.width / 130), 0, Math.PI*2);
+      ctx.fillStyle = (i === 4 || i === 8) ? "#ffcf5a" : "#ffffff";
+      ctx.fill();
+    });
+  });
+  setStatus("Hand detected — tracking " + hands[0].length + " landmarks.", true);
+}
+
+function loop() {
+  if (!running) return;
+  if (video.currentTime !== lastVideoTime && video.readyState >= 2) {
+    lastVideoTime = video.currentTime;
+    const results = landmarker.detectForVideo(video, performance.now());
+    drawResults(results);
+  }
+  requestAnimationFrame(loop);
+}
+
+startBtn.addEventListener("click", startCamera);
+setupModel().catch(err => {
+  setStatus("Could not load hand tracking: " + err.message);
+  detailEl.textContent = "Check your internet connection, then reload the page. The original v0.1 app remains unchanged.";
+});
+</script>
+</body>
+</html>
