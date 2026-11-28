@@ -1,0 +1,371 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no">
+<title>AI Spatial Camera v0.3</title>
+<style>
+  html, body { margin:0; background:#111; color:#eee; font-family:sans-serif; overscroll-behavior:none; }
+  #stage { position:relative; margin:0 auto; width:100%; aspect-ratio:3/4; background:#000; overflow:hidden; }
+  #stage video, #stage canvas { position:absolute; inset:0; width:100%; height:100%; }
+  #video { object-fit:fill; }
+  #gl { touch-action:none; }
+  #ov { pointer-events:none; }
+  #hud { position:absolute; left:6px; top:6px; padding:4px 8px; border-radius:6px; background:rgba(0,0,0,.55);
+         font-size:13px; font-family:monospace; pointer-events:none; }
+  #startBtn { position:absolute; left:50%; top:50%; transform:translate(-50%,-50%); font-size:20px; padding:14px 26px;
+              border:0; border-radius:10px; background:#2a7; color:#fff; }
+  #panel { max-width:520px; margin:0 auto; padding:8px; font-size:14px; }
+  #msg { color:#9f9; margin:4px 0 6px; min-height:18px; }
+  button, select { font-size:15px; padding:8px 10px; margin:3px 2px; }
+  .row { display:flex; align-items:center; gap:6px; margin:4px 0; }
+  .row input[type=range] { flex:1; }
+  details { background:#1c1c1c; border-radius:6px; padding:4px 8px; margin:6px 0; }
+  #stats { font-family:monospace; font-size:13px; line-height:1.5; background:#222; padding:8px; border-radius:6px; white-space:pre; }
+</style>
+</head>
+<body>
+
+<div id="stage">
+  <video id="video" playsinline muted autoplay></video>
+  <canvas id="gl"></canvas>
+  <canvas id="ov"></canvas>
+  <div id="hud">Tap Start</div>
+  <button id="startBtn">Start camera</button>
+</div>
+
+<div id="panel">
+  <div id="msg">Touch a shape to drag it. Tap Start for camera + hand tracking.</div>
+  <button id="handBtn">Hand: ON</button>
+  <button id="camBtn">Camera: Front</button>
+  <button id="resetBtn">Reset</button>
+  <button id="spinBtn">Spin: OFF</button>
+  <button id="ptsBtn">Points: ON</button>
+
+  <details>
+    <summary>Settings and calibration</summary>
+    <div class="row">Resolution
+      <select id="resSel"><option value="low" selected>Low (320x240)</option><option value="mid">Medium (640x480)</option></select>
+    </div>
+    <div class="row">Processor
+      <select id="delSel"><option value="GPU" selected>GPU</option><option value="CPU">CPU</option></select>
+    </div>
+    <div class="row">Detections/sec
+      <select id="fpsSel"><option value="10">10</option><option value="15" selected>15</option><option value="20">20</option><option value="30">30</option></select>
+    </div>
+    <div class="row">Grab below <input id="grabSl" type="range" min="0.10" max="0.60" step="0.01" value="0.30"><span id="grabVal">0.30</span></div>
+    <div class="row">Release above <input id="relSl" type="range" min="0.30" max="1.00" step="0.01" value="0.50"><span id="relVal">0.50</span></div>
+  </details>
+
+  <div id="stats">Waiting...</div>
+</div>
+
+<script src="https://cdnjs.cloudflare.com/ajax/libs/three.js/r128/three.min.js"></script>
+<script type="module">
+import { HandLandmarker, FilesetResolver } from "https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14/vision_bundle.mjs";
+
+const WASM  = "https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14/wasm";
+const MODEL = "https://storage.googleapis.com/mediapipe-models/hand_landmarker/hand_landmarker/float16/1/hand_landmarker.task";
+
+const $ = id => document.getElementById(id);
+const stage = $("stage"), video = $("video"), glCanvas = $("gl"), ov = $("ov"), octx = ov.getContext("2d");
+const msgEl = $("msg"), hudEl = $("hud"), statsEl = $("stats");
+const say = t => { msgEl.textContent = t; };
+window.addEventListener("error", e => say("JS error: " + e.message));
+window.addEventListener("unhandledrejection", e => say("Error: " + ((e.reason && e.reason.message) || e.reason)));
+
+if (typeof THREE === "undefined") { say("Three.js failed to load. Check your internet connection and reload."); throw new Error("no THREE"); }
+
+/* ---------- STATE ---------- */
+let facing = "user";            // "user" = front camera (mirrored), "environment" = rear
+let stream = null, camOn = false;
+let handOn = true, spinOn = false, showPts = true;
+let landmarker = null, loadingModel = false, activeDelegate = "-";
+let lastVideoTime = -1, lastInfer = 0, lastHandTime = 0;
+let inferMs = 0, avgMs = 0, detCount = 0, detFps = 0, detWinStart = performance.now();
+let pinched = false, handSeen = false, gesture = "off", ratio = 0, rawD = 0;
+const sm = { x: 0, y: 0 };      // smoothed pinch point (0..1 screen coords, already un-mirrored)
+const grab = { obj: null, source: null, pid: null, z: 0, offset: new THREE.Vector3() };
+
+/* ---------- THREE SCENE (transparent over the camera) ---------- */
+const renderer = new THREE.WebGLRenderer({ canvas: glCanvas, alpha: true, antialias: false });
+renderer.setClearColor(0x000000, 0);
+renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 1.25));
+const scene = new THREE.Scene();
+const cam = new THREE.PerspectiveCamera(50, 0.75, 0.1, 50);
+cam.position.set(0, 0, 6);
+scene.add(new THREE.AmbientLight(0xffffff, 0.7));
+const sun = new THREE.DirectionalLight(0xffffff, 0.9); sun.position.set(2, 3, 4); scene.add(sun);
+
+function makeObj(name, geo, color, pos, rot) {
+  const m = new THREE.Mesh(geo, new THREE.MeshStandardMaterial({ color, roughness: 0.5 }));
+  m.name = name;
+  m.position.copy(pos); m.rotation.set(rot[0], rot[1], rot[2]);
+  m.userData.target = pos.clone();                                   // where it is heading (smooth follow)
+  m.userData.home = { p: pos.clone(), r: rot.slice() };
+  scene.add(m);
+  return m;
+}
+const cube   = makeObj("Cube",   new THREE.BoxGeometry(1, 1, 1),        0xff6644, new THREE.Vector3(-1, 0.6, 0), [0.4, 0.6, 0]);
+const sphere = makeObj("Sphere", new THREE.SphereGeometry(0.62, 24, 18), 0x44aaff, new THREE.Vector3(1, -0.6, 0), [0, 0, 0]);
+const objects = [cube, sphere];
+
+/* ---------- LAYOUT (stage matches the video shape so hand and screen line up) ---------- */
+function layout() {
+  const vw = video.videoWidth, vh = video.videoHeight;
+  const ar = (vw && vh) ? vw / vh : (innerHeight > innerWidth ? 3 / 4 : 4 / 3);
+  stage.style.width = Math.min(innerWidth, innerHeight * 0.68 * ar) + "px";
+  stage.style.aspectRatio = String(ar);
+  const w = stage.clientWidth, h = stage.clientHeight;
+  renderer.setSize(w, h, false);
+  cam.aspect = w / h; cam.updateProjectionMatrix();
+  ov.width = w; ov.height = h;
+}
+addEventListener("resize", layout);
+addEventListener("orientationchange", () => setTimeout(layout, 300));
+layout();
+
+/* ---------- PICK / GRAB / MOVE / RELEASE ---------- */
+const ray = new THREE.Raycaster(), v2 = new THREE.Vector2(), plane = new THREE.Plane(new THREE.Vector3(0, 0, 1), 0);
+const tmp = new THREE.Vector3(), hitV = new THREE.Vector3();
+
+function pick(x, y, tol) {           // x,y in -1..1. Tests centre plus 4 nearby points = forgiving for a shaky fingertip
+  const offs = [[0, 0], [tol, 0], [-tol, 0], [0, tol], [0, -tol]];
+  for (const [ox, oy] of offs) {
+    ray.setFromCamera(v2.set(x + ox, y + oy), cam);
+    const hits = ray.intersectObjects(objects, false);
+    if (hits.length) return hits[0].object;
+  }
+  return null;
+}
+function planeHit(x, y) {            // where the camera ray crosses the object's flat "interaction plane"
+  ray.setFromCamera(v2.set(x, y), cam);
+  return ray.ray.intersectPlane(plane, hitV);
+}
+function tryGrab(source, x, y) {
+  if (grab.obj) return;
+  const o = pick(x, y, source === "hand" ? 0.08 : 0.03);
+  if (!o) return;                                        // pinch on empty space selects nothing
+  plane.constant = -o.userData.target.z;
+  const hit = planeHit(x, y);
+  if (!hit) return;
+  grab.obj = o; grab.source = source; grab.z = o.userData.target.z;
+  grab.offset.copy(o.userData.target).sub(hit);          // remember hand-to-object offset
+  o.material.emissive.setHex(0x3366ff);                  // highlight
+}
+function moveGrab(x, y) {
+  if (!grab.obj) return;
+  plane.constant = -grab.z;
+  const hit = planeHit(x, y);
+  if (!hit) return;
+  tmp.copy(hit).add(grab.offset); tmp.z = grab.z;
+  grab.obj.userData.target.copy(tmp);
+}
+function releaseGrab() {
+  if (grab.obj) grab.obj.material.emissive.setHex(0x000000);
+  grab.obj = null; grab.source = null; grab.pid = null;
+}
+
+/* ---------- TOUCH FALLBACK ---------- */
+function ptrNdc(e) {
+  const r = glCanvas.getBoundingClientRect();
+  return [((e.clientX - r.left) / r.width) * 2 - 1, 1 - ((e.clientY - r.top) / r.height) * 2];
+}
+glCanvas.addEventListener("pointerdown", e => {
+  if (grab.obj) return;
+  const [x, y] = ptrNdc(e);
+  tryGrab("touch", x, y);
+  if (grab.obj) { grab.pid = e.pointerId; glCanvas.setPointerCapture(e.pointerId); }
+});
+glCanvas.addEventListener("pointermove", e => {
+  if (grab.source === "touch" && e.pointerId === grab.pid) { const [x, y] = ptrNdc(e); moveGrab(x, y); }
+});
+const touchEnd = e => { if (grab.source === "touch" && e.pointerId === grab.pid) releaseGrab(); };
+glCanvas.addEventListener("pointerup", touchEnd);
+glCanvas.addEventListener("pointercancel", touchEnd);
+
+/* ---------- HAND TRACKING ---------- */
+const LINKS = [[0,1],[1,2],[2,3],[3,4],[0,5],[5,6],[6,7],[7,8],[5,9],[9,10],[10,11],[11,12],
+  [9,13],[13,14],[14,15],[15,16],[13,17],[17,18],[18,19],[19,20],[0,17]];
+const clamp = (v, a, b) => Math.max(a, Math.min(b, v));
+
+async function makeLandmarker(delegate) {
+  const fileset = await FilesetResolver.forVisionTasks(WASM);
+  return HandLandmarker.createFromOptions(fileset, {
+    baseOptions: { modelAssetPath: MODEL, delegate }, runningMode: "VIDEO", numHands: 1
+  });
+}
+async function ensureLandmarker() {
+  if (loadingModel) return;
+  loadingModel = true;
+  if (landmarker) { landmarker.close(); landmarker = null; }
+  const want = $("delSel").value;
+  try {
+    say("Loading hand model (needs internet the first time)...");
+    try { landmarker = await makeLandmarker(want); activeDelegate = want; }
+    catch (e) {
+      if (want !== "GPU") throw e;
+      landmarker = await makeLandmarker("CPU"); activeDelegate = "CPU (GPU failed)";
+    }
+    say("Hand tracking ready. Pinch thumb and index finger over a shape.");
+  } catch (e) {
+    landmarker = null; handOn = false; $("handBtn").textContent = "Hand: OFF";
+    say("Hand model failed: " + e.message + ". Touch still works.");
+  }
+  loadingModel = false;
+}
+
+function onHand(lm, t) {
+  octx.clearRect(0, 0, ov.width, ov.height);
+  if (!lm) {
+    handSeen = false;
+    if (t - lastHandTime > 400) {                  // hand gone for 0.4 s: let go of whatever it held
+      pinched = false; gesture = "no hand";
+      if (grab.source === "hand") releaseGrab();
+    }
+    return;
+  }
+  lastHandTime = t; handSeen = true;
+  const ar = (video.videoWidth / video.videoHeight) || 1;
+  const a = lm[4], b = lm[8], wr = lm[0], mc = lm[9];
+  rawD = Math.hypot(a.x - b.x, a.y - b.y);                              // plain normalized distance (from your spec)
+  const d = Math.hypot((a.x - b.x) * ar, a.y - b.y);                    // same, corrected for the video shape
+  const size = Math.hypot((wr.x - mc.x) * ar, wr.y - mc.y) || 1e-6;     // hand size: wrist to middle knuckle
+  ratio = d / size;                                                     // pinch relative to hand size = works at any distance
+
+  const mx = (a.x + b.x) / 2, my = (a.y + b.y) / 2;                     // midpoint of thumb and index tips
+  const sx = facing === "user" ? 1 - mx : mx;                           // un-mirror for the front camera
+  if (!pinched) { sm.x = sx; sm.y = my; }                               // light smoothing only while holding
+  else { sm.x += (sx - sm.x) * 0.6; sm.y += (my - sm.y) * 0.6; }
+  const nx = clamp(sm.x * 2 - 1, -0.98, 0.98), ny = clamp(1 - sm.y * 2, -0.98, 0.98);
+
+  const gT = +$("grabSl").value, rT = Math.max(+$("relSl").value, gT + 0.08);   // two thresholds = hysteresis
+  if (!pinched && ratio < gT) { pinched = true; tryGrab("hand", nx, ny); }
+  else if (pinched && ratio > rT) { pinched = false; if (grab.source === "hand") releaseGrab(); }
+  gesture = pinched ? "PINCH" : "open hand";
+  if (pinched && grab.source === "hand") moveGrab(nx, ny);
+
+  // draw (only when a fresh result arrives)
+  const W = ov.width, H = ov.height, X = p => (facing === "user" ? 1 - p.x : p.x) * W, Y = p => p.y * H;
+  if (showPts) {
+    octx.strokeStyle = "#0f0"; octx.lineWidth = 2; octx.beginPath();
+    for (const [i, j] of LINKS) { octx.moveTo(X(lm[i]), Y(lm[i])); octx.lineTo(X(lm[j]), Y(lm[j])); }
+    octx.stroke();
+    octx.fillStyle = "#f33"; octx.beginPath();
+    for (let i = 0; i < 21; i++) octx.rect(X(lm[i]) - 2, Y(lm[i]) - 2, 4, 4);
+    octx.fill();
+  }
+  octx.strokeStyle = pinched ? "#f0f" : "#0ff"; octx.lineWidth = 3;     // pinch cursor
+  octx.beginPath(); octx.arc(sm.x * W, sm.y * H, 12, 0, 6.283); octx.stroke();
+}
+
+/* ---------- CAMERA (one stream, shared) ---------- */
+function stopStream() { if (stream) stream.getTracks().forEach(t => t.stop()); stream = null; }
+async function startCamera() {
+  stopStream();
+  const low = $("resSel").value === "low";
+  let w = low ? 320 : 640, h = low ? 240 : 480;
+  if (innerHeight > innerWidth) [w, h] = [h, w];
+  stream = await navigator.mediaDevices.getUserMedia({
+    audio: false,
+    video: { facingMode: { ideal: facing }, width: { ideal: w }, height: { ideal: h }, frameRate: { ideal: 30 } }
+  });
+  video.srcObject = stream;
+  await video.play();
+  video.style.transform = facing === "user" ? "scaleX(-1)" : "none";
+  lastVideoTime = -1; camOn = true;
+  layout();
+}
+function cameraError(e) {
+  const n = e && e.name;
+  if (n === "NotAllowedError") say("Camera blocked. In Chrome tap the lock icon by the address bar, open Permissions, allow Camera, then reload. Touch still works.");
+  else if (n === "NotReadableError") say("Camera is busy. Close other apps or tabs using it, then try again.");
+  else if (n === "NotFoundError" || n === "OverconstrainedError") say("No matching camera found (" + n + "). Try the other camera.");
+  else say("Camera error: " + ((e && e.message) || e));
+}
+
+/* ---------- BUTTONS ---------- */
+$("startBtn").onclick = async () => {
+  $("startBtn").disabled = true;
+  try { say("Starting camera..."); await startCamera(); }
+  catch (e) { cameraError(e); $("startBtn").disabled = false; return; }
+  $("startBtn").style.display = "none";
+  if (handOn) await ensureLandmarker(); else say("Camera on. Hand tracking is OFF.");
+};
+$("handBtn").onclick = async () => {
+  handOn = !handOn;
+  $("handBtn").textContent = "Hand: " + (handOn ? "ON" : "OFF");
+  if (!handOn) { if (grab.source === "hand") releaseGrab(); pinched = false; gesture = "off"; octx.clearRect(0, 0, ov.width, ov.height); }
+  else if (!landmarker) await ensureLandmarker();
+};
+$("camBtn").onclick = async () => {
+  facing = facing === "user" ? "environment" : "user";
+  $("camBtn").textContent = "Camera: " + (facing === "user" ? "Front" : "Rear");
+  if (grab.source === "hand") releaseGrab();
+  pinched = false;
+  if (camOn) { try { await startCamera(); } catch (e) { cameraError(e); } }
+};
+$("resetBtn").onclick = () => {
+  releaseGrab();
+  for (const o of objects) {
+    o.position.copy(o.userData.home.p); o.userData.target.copy(o.userData.home.p);
+    o.rotation.set(...o.userData.home.r); o.scale.set(1, 1, 1);
+  }
+};
+$("spinBtn").onclick = () => { spinOn = !spinOn; $("spinBtn").textContent = "Spin: " + (spinOn ? "ON" : "OFF"); };
+$("ptsBtn").onclick = () => { showPts = !showPts; $("ptsBtn").textContent = "Points: " + (showPts ? "ON" : "OFF"); };
+$("resSel").onchange = async () => { if (camOn) { try { await startCamera(); } catch (e) { cameraError(e); } } };
+$("delSel").onchange = async () => { if (handOn && camOn) await ensureLandmarker(); };
+$("grabSl").oninput = () => { $("grabVal").textContent = (+$("grabSl").value).toFixed(2); };
+$("relSl").oninput  = () => { $("relVal").textContent  = (+$("relSl").value).toFixed(2); };
+
+/* ---------- MAIN LOOP (drawing every frame; detection only when due) ---------- */
+let frames = 0, renderFps = 0, fpsWin = performance.now(), statT = 0;
+function frame() {
+  requestAnimationFrame(frame);
+  const now = performance.now();
+
+  if (handOn && landmarker && !loadingModel && camOn && video.readyState >= 2 &&
+      video.currentTime !== lastVideoTime && now - lastInfer >= 1000 / Number($("fpsSel").value)) {
+    lastVideoTime = video.currentTime; lastInfer = now;
+    const t0 = performance.now();
+    try {
+      const res = landmarker.detectForVideo(video, t0);
+      inferMs = performance.now() - t0;
+      avgMs = avgMs ? avgMs * 0.9 + inferMs * 0.1 : inferMs;
+      detCount++;
+      onHand(res.landmarks && res.landmarks[0], t0);
+    } catch (e) {
+      say("Detection error: " + e.message); handOn = false; $("handBtn").textContent = "Hand: OFF";
+    }
+  }
+
+  for (const o of objects) {                       // objects glide toward their target between detections
+    o.position.lerp(o.userData.target, 0.35);
+    if (spinOn && o !== grab.obj) o.rotation.y += 0.012;
+  }
+  renderer.render(scene, cam);
+
+  frames++;
+  if (now - fpsWin >= 1000) {
+    renderFps = frames * 1000 / (now - fpsWin); detFps = detCount * 1000 / (now - detWinStart);
+    frames = 0; detCount = 0; fpsWin = now; detWinStart = now;
+  }
+  if (now - statT > 250) { statT = now; updateStats(); }
+}
+function updateStats() {
+  const gT = (+$("grabSl").value).toFixed(2), rT = Math.max(+$("relSl").value, +$("grabSl").value + 0.08).toFixed(2);
+  hudEl.textContent = "Gesture: " + gesture + " | Selected: " + (grab.obj ? grab.obj.name + " (" + grab.source + ")" : "none");
+  statsEl.textContent =
+    "Hand tracking: " + (handOn ? "ON" : "OFF") + "  (" + activeDelegate + ")\n" +
+    "Detections:   " + detFps.toFixed(1) + " per second\n" +
+    "Inference:    " + inferMs.toFixed(1) + " ms (avg " + avgMs.toFixed(1) + ")\n" +
+    "Render:       " + renderFps.toFixed(0) + " fps\n" +
+    "Pinch ratio:  " + ratio.toFixed(2) + "  (grab < " + gT + ", release > " + rT + ")\n" +
+    "Raw pinch d:  " + rawD.toFixed(3) + "\n" +
+    "Video:        " + video.videoWidth + " x " + video.videoHeight;
+}
+requestAnimationFrame(frame);
+</script>
+</body>
+</html>
