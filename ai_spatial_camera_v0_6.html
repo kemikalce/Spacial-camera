@@ -1,0 +1,607 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no">
+<title>AI Spatial Camera v0.6</title>
+<style>
+  html, body { margin:0; background:#111; color:#eee; font-family:sans-serif; overscroll-behavior:none; }
+  #stage { position:relative; margin:0 auto; width:100%; aspect-ratio:3/4; background:#000; overflow:hidden; }
+  #stage video, #stage canvas { position:absolute; inset:0; width:100%; height:100%; }
+  #video { object-fit:fill; }
+  #gl { touch-action:none; }
+  #ov { pointer-events:none; }
+  #hud { position:absolute; left:6px; top:6px; padding:4px 8px; border-radius:6px; background:rgba(0,0,0,.55);
+         font-size:12px; line-height:1.4; font-family:monospace; pointer-events:none; white-space:pre; }
+  #loadTag { position:absolute; left:6px; bottom:6px; padding:4px 8px; border-radius:6px; background:rgba(0,0,0,.6);
+             font-size:12px; font-family:monospace; pointer-events:none; display:none; }
+  #startBtn { position:absolute; left:50%; top:50%; transform:translate(-50%,-50%); font-size:20px; padding:14px 26px;
+              border:0; border-radius:10px; background:#2a7; color:#fff; }
+  #panel { max-width:520px; margin:0 auto; padding:8px; font-size:14px; }
+  #msg { color:#9f9; margin:4px 0 2px; min-height:18px; }
+  #modelMsg { color:#fc6; margin:2px 0 6px; min-height:18px; }
+  #modelMsg.err { color:#f88; }
+  #modelMsg.ok { color:#9cf; }
+  button, select { font-size:15px; padding:8px 10px; margin:3px 2px; }
+  .row { display:flex; align-items:center; gap:6px; margin:4px 0; }
+  .row input[type=range] { flex:1; }
+  details { background:#1c1c1c; border-radius:6px; padding:4px 8px; margin:6px 0; }
+  #stats { font-family:monospace; font-size:13px; line-height:1.5; background:#222; padding:8px; border-radius:6px; white-space:pre; }
+</style>
+</head>
+<body>
+
+<div id="stage">
+  <video id="video" playsinline muted autoplay></video>
+  <canvas id="gl"></canvas>
+  <canvas id="ov"></canvas>
+  <div id="hud">Tap Start</div>
+  <div id="loadTag">Loading duck...</div>
+  <button id="startBtn">Start camera</button>
+</div>
+
+<div id="panel">
+  <div id="msg">Touch a shape to drag it. Tap Start for camera + hand tracking.</div>
+  <div id="modelMsg">Duck: waiting...</div>
+  <button id="handBtn">Hand: ON</button>
+  <button id="camBtn">Camera: Front</button>
+  <button id="resetBtn">Reset all</button>
+  <button id="duckResetBtn" disabled>Reset duck</button>
+  <button id="retryBtn" style="display:none">Retry duck</button>
+  <button id="rotBtn">2-hand rotate: ON</button>
+  <button id="spinBtn">Spin: OFF</button>
+  <button id="ptsBtn">Points: ON</button>
+
+  <details>
+    <summary>Settings and calibration</summary>
+    <div class="row">Hands to track
+      <select id="handsSel"><option value="2" selected>2 (scaling)</option><option value="1">1 (faster)</option></select>
+    </div>
+    <div class="row">Resolution
+      <select id="resSel"><option value="low" selected>Low (320x240)</option><option value="mid">Medium (640x480)</option></select>
+    </div>
+    <div class="row">Processor
+      <select id="delSel"><option value="GPU" selected>GPU</option><option value="CPU">CPU</option></select>
+    </div>
+    <div class="row">Detections/sec
+      <select id="fpsSel"><option value="10">10</option><option value="15" selected>15</option><option value="20">20</option><option value="30">30</option></select>
+    </div>
+    <div class="row">Grab below <input id="grabSl" type="range" min="0.10" max="0.60" step="0.01" value="0.30"><span id="grabVal">0.30</span></div>
+    <div class="row">Release above <input id="relSl" type="range" min="0.30" max="1.00" step="0.01" value="0.50"><span id="relVal">0.50</span></div>
+    <div class="row"><label><input type="checkbox" id="swapCb" checked> Swap Left/Right labels (untick if they look wrong)</label></div>
+  </details>
+
+  <div id="stats">Waiting...</div>
+</div>
+
+<!-- Both files come from the SAME Three.js version (r128). Never mix versions. -->
+<script src="https://cdn.jsdelivr.net/npm/three@0.128.0/build/three.min.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/three@0.128.0/examples/js/loaders/GLTFLoader.js"></script>
+<script type="module">
+import { HandLandmarker, FilesetResolver } from "https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14/vision_bundle.mjs";
+
+const WASM  = "https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14/wasm";
+const MODEL = "https://storage.googleapis.com/mediapipe-models/hand_landmarker/hand_landmarker/float16/1/hand_landmarker.task";
+const DUCK_URL = "https://raw.githubusercontent.com/KhronosGroup/glTF-Sample-Assets/main/Models/Duck/glTF-Binary/Duck.glb";
+const DUCK_SIZE = 1.6;                    // the duck's longest side after normalising (cube is 1.0)
+
+/* Tunable numbers */
+const SCALE_MIN = 0.3, SCALE_MAX = 3.0;
+const ROT_DEADZONE = 0.14;
+const TWO_MIN_DIST = 0.08;
+const LOST_MS = 400;
+const MATCH_MAX = 0.4;
+const HL_ONE = 0x2b55d6, HL_TWO = 0x1f9a50;    // highlight colours: blue = one hand/touch, green = two hands
+
+const $ = id => document.getElementById(id);
+const stage = $("stage"), video = $("video"), glCanvas = $("gl"), ov = $("ov"), octx = ov.getContext("2d");
+const msgEl = $("msg"), hudEl = $("hud"), statsEl = $("stats"), modelEl = $("modelMsg"), loadTag = $("loadTag");
+const say = t => { msgEl.textContent = t; };
+const modelSay = (t, cls) => { modelEl.textContent = t; modelEl.className = cls || ""; };
+window.addEventListener("error", e => say("JS error: " + e.message));
+window.addEventListener("unhandledrejection", e => say("Error: " + ((e.reason && e.reason.message) || e.reason)));
+if (typeof THREE === "undefined") { say("Three.js failed to load. Check your internet connection and reload."); throw new Error("no THREE"); }
+
+/* ---------- STATE ---------- */
+let facing = "user", stream = null, camOn = false;
+let handOn = true, spinOn = false, showPts = true, rotOn = true;
+let landmarker = null, loadingModel = false, activeDelegate = "-";
+let lastVideoTime = -1, lastInfer = 0, lostAt = -99999;
+let inferMs = 0, avgMs = 0, detCount = 0, detFps = 0, detWinStart = performance.now();
+const grab = { obj: null, source: null, slot: null, pid: null, z: 0, offset: new THREE.Vector3() };
+const two = { active: false, obj: null, d0: 1, dSm: 1, angPrev: 0, cum: 0, rot: 0, startScale: 1, startQ: new THREE.Quaternion() };
+
+function newHand(id) {
+  return { id, active: false, seenNow: false, label: "?", lastSeen: 0, lm: null, pinched: false, justPinched: false, justReleased: false,
+           ratio: 0, pnx: 0, pny: 0, palm: { x: 0, y: 0 }, wrist: { x: 0, y: 0 } };
+}
+const hands = [newHand(0), newHand(1)];
+
+/* ---------- THREE SCENE ---------- */
+const renderer = new THREE.WebGLRenderer({ canvas: glCanvas, alpha: true, antialias: false });
+renderer.setClearColor(0x000000, 0);
+renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 1.25));   // same limit as before
+renderer.outputEncoding = THREE.sRGBEncoding;                            // GLB textures are sRGB: this keeps their colours right
+const scene = new THREE.Scene();
+const cam = new THREE.PerspectiveCamera(50, 0.75, 0.1, 50);
+cam.position.set(0, 0, 6);
+scene.add(new THREE.AmbientLight(0xffffff, 0.7));
+const sun = new THREE.DirectionalLight(0xffffff, 0.9); sun.position.set(2, 3, 4); scene.add(sun);
+
+/* An "interactive object" is a ROOT (Mesh or Group). Position, rotation, scale and highlight all work on the whole root. */
+function registerInteractive(o, name, pos, rot) {
+  o.name = name; o.userData.isRoot = true;
+  o.position.copy(pos); o.rotation.set(rot[0], rot[1], rot[2]);
+  o.userData.target = pos.clone();
+  o.userData.targetQ = o.quaternion.clone();
+  o.userData.targetScale = 1;
+  o.userData.home = { p: pos.clone(), r: rot.slice() };
+  scene.add(o);
+  return o;
+}
+function makeObj(name, geo, color, pos, rot) {
+  return registerInteractive(new THREE.Mesh(geo, new THREE.MeshStandardMaterial({ color, roughness: 0.5 })), name, pos, rot);
+}
+const cube   = makeObj("Cube",   new THREE.BoxGeometry(1, 1, 1),         0xff6644, new THREE.Vector3(-1, 1.3, 0), [0.4, 0.6, 0]);
+const sphere = makeObj("Sphere", new THREE.SphereGeometry(0.62, 24, 18), 0x44aaff, new THREE.Vector3(1, 1.3, 0), [0, 0, 0]);
+const objects = [cube, sphere];          // list of ROOTS (the duck is added here when it has loaded)
+let duck = null;
+
+/*TEST-BEGIN*/
+function rootOf(n) {                      // a hit on any child mesh -> the interactive root that owns it
+  while (n && !n.userData.isRoot) n = n.parent;
+  return n || null;
+}
+function setHighlight(root, hex) {        // hex = colour to glow, or null to restore. Handles many child meshes and material arrays.
+  root.traverse(n => {
+    if (!n.isMesh) return;
+    const mats = Array.isArray(n.material) ? n.material : [n.material];
+    for (const m of mats) {
+      if (!m || !m.emissive) continue;    // some materials have no emissive: skip them safely
+      if (m.userData.emi0 === undefined) m.userData.emi0 = m.emissive.getHex();
+      m.emissive.setHex(hex === null ? m.userData.emi0 : hex);
+    }
+  });
+}
+function normalizeModel(model, targetSize) {   // scale so the longest side = targetSize, then centre on the origin
+  model.updateMatrixWorld(true);
+  const box = new THREE.Box3().setFromObject(model);
+  const size = box.getSize(new THREE.Vector3());
+  const maxDim = Math.max(size.x, size.y, size.z);
+  if (!isFinite(maxDim) || maxDim <= 0) throw new Error("model has no visible geometry");
+  model.scale.multiplyScalar(targetSize / maxDim);
+  model.updateMatrixWorld(true);
+  box.setFromObject(model);
+  model.position.sub(box.getCenter(new THREE.Vector3()));
+  model.updateMatrixWorld(true);
+  return maxDim;
+}
+function pick(x, y, tol) {                // recursive raycast: finds child meshes, returns the ROOT
+  const offs = [[0, 0], [tol, 0], [-tol, 0], [0, tol], [0, -tol]];
+  for (const [ox, oy] of offs) {
+    ray.setFromCamera(v2.set(x + ox, y + oy), cam);
+    const hits = ray.intersectObjects(objects, true);
+    for (const h of hits) { const r = rootOf(h.object); if (r) return r; }
+  }
+  return null;
+}
+/*TEST-END*/
+
+/* ---------- LOAD THE DUCK (GLB) ---------- */
+let duckLoading = false;
+function loadDuck() {
+  if (duckLoading || duck) return;
+  $("retryBtn").style.display = "none";
+  if (!THREE.GLTFLoader) { modelSay("Duck: GLTFLoader failed to load (check internet, then Retry). Cube and sphere still work.", "err"); $("retryBtn").style.display = ""; return; }
+  duckLoading = true;
+  loadTag.style.display = "block"; loadTag.textContent = "Loading duck...";
+  modelSay("Duck: loading...");
+  const slow = setTimeout(() => { if (duckLoading) modelSay("Duck: still loading, slow connection..."); }, 15000);
+  const fail = msg => {
+    clearTimeout(slow); duckLoading = false;
+    loadTag.style.display = "none";
+    modelSay("Duck failed: " + msg + ". Cube and sphere still work.", "err");
+    $("retryBtn").style.display = "";
+  };
+  new THREE.GLTFLoader().load(DUCK_URL,
+    gltf => {
+      try {
+        const model = gltf.scene;
+        const orig = normalizeModel(model, DUCK_SIZE);
+        const root = new THREE.Group();
+        root.add(model);
+        let meshes = 0, tris = 0;
+        model.traverse(n => { if (n.isMesh) { meshes++; const g = n.geometry; tris += (g.index ? g.index.count : g.attributes.position.count) / 3; } });
+        registerInteractive(root, "Duck", new THREE.Vector3(0, -1.0, 0), [0.15, 0.6, 0]);
+        objects.push(root); duck = root;
+        clearTimeout(slow); duckLoading = false;
+        loadTag.style.display = "none";
+        $("duckResetBtn").disabled = false;
+        modelSay("Duck ready: " + meshes + " mesh(es), " + Math.round(tris) + " triangles", "ok");
+      } catch (e) { fail(e.message); }
+    },
+    ev => {
+      const pct = ev.lengthComputable && ev.total ? Math.round(ev.loaded / ev.total * 100) + "%" : Math.round(ev.loaded / 1024) + " KB";
+      loadTag.textContent = "Loading duck... " + pct; modelSay("Duck: loading " + pct);
+    },
+    err => fail((err && err.message) || "download error")
+  );
+}
+$("retryBtn").onclick = loadDuck;
+
+function layout() {
+  const vw = video.videoWidth, vh = video.videoHeight;
+  const ar = (vw && vh) ? vw / vh : (innerHeight > innerWidth ? 3 / 4 : 4 / 3);
+  stage.style.width = Math.min(innerWidth, innerHeight * 0.68 * ar) + "px";
+  stage.style.aspectRatio = String(ar);
+  const w = stage.clientWidth, h = stage.clientHeight;
+  renderer.setSize(w, h, false);
+  cam.aspect = w / h; cam.updateProjectionMatrix();
+  ov.width = w; ov.height = h;
+}
+addEventListener("resize", layout);
+addEventListener("orientationchange", () => setTimeout(layout, 300));
+layout();
+
+/* ---------- GRAB / MOVE / RELEASE ---------- */
+const ray = new THREE.Raycaster(), v2 = new THREE.Vector2(), plane = new THREE.Plane(new THREE.Vector3(0, 0, 1), 0);
+const tmp = new THREE.Vector3(), hitV = new THREE.Vector3(), Z_AXIS = new THREE.Vector3(0, 0, 1), qz = new THREE.Quaternion();
+const spinQ = new THREE.Quaternion().setFromAxisAngle(new THREE.Vector3(0, 1, 0), 0.012);
+const clamp = (v, a, b) => Math.max(a, Math.min(b, v));
+const aspect = () => (video.videoWidth / video.videoHeight) || 1;
+
+function planeHit(x, y) { ray.setFromCamera(v2.set(x, y), cam); return ray.ray.intersectPlane(plane, hitV); }
+
+function tryGrab(source, x, y, slot) {
+  if (grab.obj) return;
+  const o = pick(x, y, source === "hand" ? 0.08 : 0.03);
+  if (!o) return;
+  plane.constant = -o.userData.target.z;
+  const hit = planeHit(x, y);
+  if (!hit) return;
+  grab.obj = o; grab.source = source; grab.slot = (slot === undefined ? null : slot); grab.z = o.userData.target.z;
+  grab.offset.copy(o.userData.target).sub(hit);
+  setHighlight(o, HL_ONE);
+}
+function moveGrab(x, y) {
+  if (!grab.obj) return;
+  plane.constant = -grab.z;
+  const hit = planeHit(x, y);
+  if (!hit) return;
+  tmp.copy(hit).add(grab.offset); tmp.z = grab.z;
+  grab.obj.userData.target.copy(tmp);
+}
+function releaseGrab() {
+  if (grab.obj) setHighlight(grab.obj, null);
+  grab.obj = null; grab.source = null; grab.slot = null; grab.pid = null;
+}
+
+/* ---------- TOUCH FALLBACK ---------- */
+function ptrNdc(e) {
+  const r = glCanvas.getBoundingClientRect();
+  return [((e.clientX - r.left) / r.width) * 2 - 1, 1 - ((e.clientY - r.top) / r.height) * 2];
+}
+glCanvas.addEventListener("pointerdown", e => {
+  if (grab.obj) return;
+  const [x, y] = ptrNdc(e);
+  tryGrab("touch", x, y);
+  if (grab.obj) { grab.pid = e.pointerId; glCanvas.setPointerCapture(e.pointerId); }
+});
+glCanvas.addEventListener("pointermove", e => {
+  if (grab.source === "touch" && e.pointerId === grab.pid) { const [x, y] = ptrNdc(e); moveGrab(x, y); }
+});
+const touchEnd = e => { if (grab.source === "touch" && e.pointerId === grab.pid) releaseGrab(); };
+glCanvas.addEventListener("pointerup", touchEnd);
+glCanvas.addEventListener("pointercancel", touchEnd);
+
+/* ---------- TWO-HAND MODE ---------- */
+function twoMetrics() {
+  const a = hands[0].palm, b = hands[1].palm, ar = aspect();
+  const dx = (b.x - a.x) * ar, dy = b.y - a.y;
+  return { dist: Math.hypot(dx, dy), ang: Math.atan2(dy, dx),
+           nx: clamp(((a.x + b.x) / 2) * 2 - 1, -0.98, 0.98), ny: clamp(1 - ((a.y + b.y) / 2) * 2, -0.98, 0.98) };
+}
+function tryStartTwo() {
+  const m = twoMetrics();
+  if (m.dist < TWO_MIN_DIST) { say("Hands too close. Spread them a little, then pinch with both."); return; }
+  const o = (grab.source === "hand") ? grab.obj : pick(m.nx, m.ny, 0.12);
+  if (!o) return;
+  plane.constant = -o.userData.target.z;
+  const hit = planeHit(m.nx, m.ny);
+  if (!hit) return;
+  if (grab.obj && grab.obj !== o) setHighlight(grab.obj, null);
+  grab.obj = o; grab.source = "two"; grab.slot = null; grab.z = o.userData.target.z;
+  grab.offset.copy(o.userData.target).sub(hit);
+  setHighlight(o, HL_TWO);
+  two.active = true; two.obj = o;
+  two.d0 = m.dist; two.dSm = m.dist; two.angPrev = m.ang; two.cum = 0; two.rot = 0;
+  two.startScale = o.userData.targetScale;
+  two.startQ.copy(o.userData.targetQ);
+}
+function updateTwo() {
+  const o = two.obj, m = twoMetrics();
+  two.dSm += (m.dist - two.dSm) * 0.5;
+  o.userData.targetScale = clamp(two.startScale * (two.dSm / two.d0), SCALE_MIN, SCALE_MAX);
+  let d = m.ang - two.angPrev;
+  if (d > Math.PI) d -= 2 * Math.PI; else if (d < -Math.PI) d += 2 * Math.PI;
+  two.angPrev = m.ang; two.cum += d;
+  if (rotOn) {
+    const c = two.cum;
+    two.rot = Math.abs(c) < ROT_DEADZONE ? 0 : c - Math.sign(c) * ROT_DEADZONE;
+    qz.setFromAxisAngle(Z_AXIS, -two.rot);
+    o.userData.targetQ.copy(two.startQ).premultiply(qz);
+  }
+  plane.constant = -grab.z;
+  const hit = planeHit(m.nx, m.ny);
+  if (hit) { tmp.copy(hit).add(grab.offset); tmp.z = grab.z; o.userData.target.copy(tmp); }
+}
+function endTwo() {
+  if (!two.active) return;
+  two.active = false; two.obj = null; two.rot = 0;
+  releaseGrab();
+}
+
+/* ---------- HAND TRACKING ---------- */
+const LINKS = [[0,1],[1,2],[2,3],[3,4],[0,5],[5,6],[6,7],[7,8],[5,9],[9,10],[10,11],[11,12],
+  [9,13],[13,14],[14,15],[15,16],[13,17],[17,18],[18,19],[19,20],[0,17]];
+const COLORS = ["#0f0", "#fd0"];
+const unm = x => (facing === "user" ? 1 - x : x);
+
+async function makeLandmarker(delegate, n) {
+  const fileset = await FilesetResolver.forVisionTasks(WASM);
+  return HandLandmarker.createFromOptions(fileset, {
+    baseOptions: { modelAssetPath: MODEL, delegate }, runningMode: "VIDEO", numHands: n
+  });
+}
+async function ensureLandmarker() {
+  if (loadingModel) return;
+  loadingModel = true; dropAll(performance.now(), true);
+  if (landmarker) { landmarker.close(); landmarker = null; }
+  const want = $("delSel").value, n = +$("handsSel").value;
+  try {
+    say("Loading hand model (needs internet the first time)...");
+    try { landmarker = await makeLandmarker(want, n); activeDelegate = want; }
+    catch (e) {
+      if (want !== "GPU") throw e;
+      landmarker = await makeLandmarker("CPU", n); activeDelegate = "CPU (GPU failed)";
+    }
+    say(n === 2 ? "Ready. Pinch with both hands over a shape, then move them apart or together." : "Ready (1 hand). Pinch over a shape.");
+  } catch (e) {
+    landmarker = null; handOn = false; $("handBtn").textContent = "Hand: OFF";
+    say("Hand model failed: " + e.message + ". Touch still works.");
+  }
+  loadingModel = false;
+}
+
+function dropHand(h, t, quiet) {
+  if (two.active) endTwo();
+  if (grab.source === "hand" && grab.slot === h.id) releaseGrab();
+  if (h.active && !quiet) lostAt = t;
+  h.active = false; h.pinched = false; h.lm = null; h.justPinched = h.justReleased = false;
+}
+function dropAll(t, quiet) { for (const h of hands) dropHand(h, t, quiet); }
+
+function assignSlots(dets) {
+  const ar = aspect(), out = dets.map(() => -1), used = [false, false], pairs = [];
+  dets.forEach((d, i) => hands.forEach(h => {
+    if (h.active) { const c = Math.hypot((d.wrist.x - h.wrist.x) * ar, d.wrist.y - h.wrist.y); if (c <= MATCH_MAX) pairs.push([c, i, h.id]); }
+  }));
+  pairs.sort((a, b) => a[0] - b[0]);
+  for (const [, i, j] of pairs) if (out[i] < 0 && !used[j]) { out[i] = j; used[j] = true; }
+  dets.forEach((d, i) => {
+    if (out[i] >= 0) return;
+    let j = hands.findIndex((h, k) => !used[k] && !h.active);
+    if (j < 0) j = hands.findIndex((h, k) => !used[k]);
+    if (j >= 0) { out[i] = j; used[j] = true; if (hands[j].active) dropHand(hands[j], performance.now(), true); }
+  });
+  return out;
+}
+
+function updateHand(h, det, t) {
+  const lm = det.lm;
+  h.active = true; h.seenNow = true; h.lastSeen = t; h.lm = lm; h.label = det.label;
+  h.wrist.x = lm[0].x; h.wrist.y = lm[0].y;
+  const ar = aspect(), a = lm[4], b = lm[8], mc = lm[9];
+  const d = Math.hypot((a.x - b.x) * ar, a.y - b.y);
+  const size = Math.hypot((lm[0].x - mc.x) * ar, lm[0].y - mc.y) || 1e-6;
+  h.ratio = d / size;
+  const mx = unm((a.x + b.x) / 2), my = (a.y + b.y) / 2;
+  if (!h.pinched) { h.spx = mx; h.spy = my; }
+  else { h.spx += (mx - h.spx) * 0.6; h.spy += (my - h.spy) * 0.6; }
+  h.pnx = clamp(h.spx * 2 - 1, -0.98, 0.98); h.pny = clamp(1 - h.spy * 2, -0.98, 0.98);
+  let px = 0, py = 0;
+  for (const i of [0, 5, 9, 13, 17]) { px += lm[i].x; py += lm[i].y; }
+  h.palm.x = unm(px / 5); h.palm.y = py / 5;
+  const gT = +$("grabSl").value, rT = Math.max(+$("relSl").value, gT + 0.08);
+  const was = h.pinched;
+  if (!was && h.ratio < gT) h.pinched = true; else if (was && h.ratio > rT) h.pinched = false;
+  h.justPinched = !was && h.pinched; h.justReleased = was && !h.pinched;
+}
+
+function onHands(res, t) {
+  octx.clearRect(0, 0, ov.width, ov.height);
+  for (const h of hands) { h.seenNow = false; h.justPinched = h.justReleased = false; }
+
+  const cats = res.handedness || res.handednesses || [];
+  const dets = (res.landmarks || []).map((lm, i) => ({
+    lm, wrist: { x: lm[0].x, y: lm[0].y }, label: (cats[i] && cats[i][0] && cats[i][0].categoryName) || "?"
+  }));
+  dets.sort((p, q) => unm(p.wrist.x) - unm(q.wrist.x));
+  const slots = assignSlots(dets);
+  dets.forEach((d, i) => { if (slots[i] >= 0) updateHand(hands[slots[i]], d, t); });
+  for (const h of hands) if (h.active && !h.seenNow && t - h.lastSeen > LOST_MS) dropHand(h, t);
+
+  const A = hands[0], B = hands[1], both = A.active && B.active;
+  if (two.active) {
+    if (!(both && A.pinched && B.pinched)) endTwo(); else updateTwo();
+  } else {
+    for (const h of hands) if (h.justReleased && grab.source === "hand" && grab.slot === h.id) releaseGrab();
+    for (const h of hands) if (h.justPinched && !grab.obj) tryGrab("hand", h.pnx, h.pny, h.id);
+    if (grab.source === "hand") { const o = hands[grab.slot]; if (o.active && o.pinched) moveGrab(o.pnx, o.pny); }
+    if (both && A.pinched && B.pinched && (A.justPinched || B.justPinched) && grab.source !== "touch") tryStartTwo();
+  }
+  drawHands();
+}
+
+function drawHands() {
+  const W = ov.width, H = ov.height;
+  for (const h of hands) {
+    if (!h.active || !h.seenNow) continue;
+    const lm = h.lm, X = p => unm(p.x) * W, Y = p => p.y * H;
+    if (showPts) {
+      octx.strokeStyle = COLORS[h.id]; octx.lineWidth = 2; octx.beginPath();
+      for (const [i, j] of LINKS) { octx.moveTo(X(lm[i]), Y(lm[i])); octx.lineTo(X(lm[j]), Y(lm[j])); }
+      octx.stroke();
+      octx.fillStyle = "#f33"; octx.beginPath();
+      for (let i = 0; i < 21; i++) octx.rect(X(lm[i]) - 2, Y(lm[i]) - 2, 4, 4);
+      octx.fill();
+    }
+    octx.strokeStyle = h.pinched ? "#f0f" : "#0ff"; octx.lineWidth = 3;
+    octx.beginPath(); octx.arc(h.spx * W, h.spy * H, 12, 0, 6.283); octx.stroke();
+  }
+  if (two.active) {
+    octx.strokeStyle = "#2f8"; octx.lineWidth = 4; octx.beginPath();
+    octx.moveTo(hands[0].palm.x * W, hands[0].palm.y * H); octx.lineTo(hands[1].palm.x * W, hands[1].palm.y * H); octx.stroke();
+  }
+}
+
+/* ---------- CAMERA ---------- */
+function stopStream() { if (stream) stream.getTracks().forEach(t => t.stop()); stream = null; }
+async function startCamera() {
+  stopStream();
+  const low = $("resSel").value === "low";
+  let w = low ? 320 : 640, h = low ? 240 : 480;
+  if (innerHeight > innerWidth) [w, h] = [h, w];
+  stream = await navigator.mediaDevices.getUserMedia({
+    audio: false, video: { facingMode: { ideal: facing }, width: { ideal: w }, height: { ideal: h }, frameRate: { ideal: 30 } }
+  });
+  video.srcObject = stream;
+  await video.play();
+  video.style.transform = facing === "user" ? "scaleX(-1)" : "none";
+  lastVideoTime = -1; camOn = true;
+  layout();
+}
+function cameraError(e) {
+  const n = e && e.name;
+  if (n === "NotAllowedError") say("Camera blocked. In Chrome tap the lock icon by the address bar, open Permissions, allow Camera, then reload. Touch still works.");
+  else if (n === "NotReadableError") say("Camera is busy. Close other apps or tabs using it, then try again.");
+  else if (n === "NotFoundError" || n === "OverconstrainedError") say("No matching camera found (" + n + "). Try the other camera.");
+  else say("Camera error: " + ((e && e.message) || e));
+}
+
+/* ---------- BUTTONS ---------- */
+function resetObj(o) {                           // puts one whole object (including all child meshes) back home
+  if (grab.obj === o) { if (two.active) endTwo(); else releaseGrab(); }
+  o.position.copy(o.userData.home.p); o.userData.target.copy(o.userData.home.p);
+  o.rotation.set(...o.userData.home.r); o.userData.targetQ.copy(o.quaternion);
+  o.scale.set(1, 1, 1); o.userData.targetScale = 1;
+}
+$("startBtn").onclick = async () => {
+  $("startBtn").disabled = true;
+  try { say("Starting camera..."); await startCamera(); }
+  catch (e) { cameraError(e); $("startBtn").disabled = false; return; }
+  $("startBtn").style.display = "none";
+  if (handOn) await ensureLandmarker(); else say("Camera on. Hand tracking is OFF.");
+};
+$("handBtn").onclick = async () => {
+  handOn = !handOn;
+  $("handBtn").textContent = "Hand: " + (handOn ? "ON" : "OFF");
+  if (!handOn) { dropAll(performance.now(), true); octx.clearRect(0, 0, ov.width, ov.height); }
+  else if (!landmarker) await ensureLandmarker();
+};
+$("camBtn").onclick = async () => {
+  facing = facing === "user" ? "environment" : "user";
+  $("camBtn").textContent = "Camera: " + (facing === "user" ? "Front" : "Rear");
+  dropAll(performance.now(), true);
+  if (camOn) { try { await startCamera(); } catch (e) { cameraError(e); } }
+};
+$("resetBtn").onclick = () => { endTwo(); releaseGrab(); objects.forEach(resetObj); };
+$("duckResetBtn").onclick = () => { if (duck) resetObj(duck); };
+$("rotBtn").onclick = () => { rotOn = !rotOn; $("rotBtn").textContent = "2-hand rotate: " + (rotOn ? "ON" : "OFF"); };
+$("spinBtn").onclick = () => { spinOn = !spinOn; $("spinBtn").textContent = "Spin: " + (spinOn ? "ON" : "OFF"); };
+$("ptsBtn").onclick = () => { showPts = !showPts; $("ptsBtn").textContent = "Points: " + (showPts ? "ON" : "OFF"); };
+$("resSel").onchange = async () => { if (camOn) { try { await startCamera(); } catch (e) { cameraError(e); } } };
+$("delSel").onchange = async () => { if (handOn && camOn) await ensureLandmarker(); };
+$("handsSel").onchange = async () => { if (handOn && camOn) await ensureLandmarker(); };
+$("grabSl").oninput = () => { $("grabVal").textContent = (+$("grabSl").value).toFixed(2); };
+$("relSl").oninput  = () => { $("relVal").textContent  = (+$("relSl").value).toFixed(2); };
+
+/* ---------- MAIN LOOP ---------- */
+let frames = 0, renderFps = 0, fpsWin = performance.now(), statT = 0;
+function frame() {
+  requestAnimationFrame(frame);
+  const now = performance.now();
+
+  if (handOn && landmarker && !loadingModel && camOn && video.readyState >= 2 &&
+      video.currentTime !== lastVideoTime && now - lastInfer >= 1000 / Number($("fpsSel").value)) {
+    lastVideoTime = video.currentTime; lastInfer = now;
+    const t0 = performance.now();
+    try {
+      const res = landmarker.detectForVideo(video, t0);
+      inferMs = performance.now() - t0;
+      avgMs = avgMs ? avgMs * 0.9 + inferMs * 0.1 : inferMs;
+      detCount++;
+      onHands(res, t0);
+    } catch (e) {
+      say("Detection error: " + e.message); handOn = false; $("handBtn").textContent = "Hand: OFF"; dropAll(now, true);
+    }
+  }
+  if (now - lastInfer > 1200 && (hands[0].active || hands[1].active)) dropAll(now);
+
+  for (const o of objects) {
+    o.position.lerp(o.userData.target, 0.35);
+    o.quaternion.slerp(o.userData.targetQ, 0.35);
+    o.scale.setScalar(o.scale.x + (o.userData.targetScale - o.scale.x) * 0.35);
+    if (spinOn && o !== grab.obj) { o.quaternion.multiply(spinQ); o.userData.targetQ.multiply(spinQ); }
+  }
+  renderer.render(scene, cam);
+
+  frames++;
+  if (now - fpsWin >= 1000) {
+    renderFps = frames * 1000 / (now - fpsWin); detFps = detCount * 1000 / (now - detWinStart);
+    frames = 0; detCount = 0; fpsWin = now; detWinStart = now;
+  }
+  if (now - statT > 250) { statT = now; updateStats(now); }
+}
+
+function dispLabel(h) {
+  if (h.label === "?") return "?";
+  return $("swapCb").checked ? (h.label === "Left" ? "Right" : "Left") : h.label;
+}
+function updateStats(now) {
+  const act = hands.filter(h => h.active);
+  const hasL = act.some(h => dispLabel(h) === "Left"), hasR = act.some(h => dispLabel(h) === "Right");
+  let l1;
+  if (!handOn) l1 = "Hand tracking OFF";
+  else if (!camOn) l1 = "Camera off";
+  else if (act.length === 0) l1 = (now - lostAt < 3000) ? "Hand tracking lost" : "No hand detected";
+  else l1 = act.length === 1 ? "One hand detected" : "Two hands detected";
+  let l2 = "Mode: ";
+  if (two.active) {
+    const s = two.obj.userData.targetScale;
+    l2 += "Scaling " + two.obj.name + "  x" + s.toFixed(2) + (s <= SCALE_MIN + 0.01 ? " (min)" : s >= SCALE_MAX - 0.01 ? " (max)" : "");
+    l2 += (rotOn && two.rot !== 0) ? "\nRotating object " + Math.round(-two.rot * 180 / Math.PI) + " deg" : "";
+  } else if (grab.obj) l2 += "Object selected: " + grab.obj.name + " (" + grab.source + ")";
+  else l2 += "none";
+  hudEl.textContent = l1 + "\nLeft: " + (hasL ? "tracked" : "-") + "   Right: " + (hasR ? "tracked" : "-") + "\n" + l2;
+
+  const hl = h => h.active ? "(" + dispLabel(h) + ") ratio " + h.ratio.toFixed(2) + (h.pinched ? " PINCH" : "") : "not seen";
+  const m = (hands[0].active && hands[1].active) ? twoMetrics() : null;
+  statsEl.textContent =
+    "Hand tracking: " + (handOn ? "ON" : "OFF") + "  (" + activeDelegate + ", max " + $("handsSel").value + " hands)\n" +
+    "Detections:   " + detFps.toFixed(1) + " per second\n" +
+    "Inference:    " + inferMs.toFixed(1) + " ms (avg " + avgMs.toFixed(1) + ")\n" +
+    "Render:       " + renderFps.toFixed(0) + " fps\n" +
+    "Hand 1:       " + hl(hands[0]) + "\n" +
+    "Hand 2:       " + hl(hands[1]) + "\n" +
+    "Palm distance:" + (m ? " " + m.dist.toFixed(2) : " -") + (two.active ? "  (start " + two.d0.toFixed(2) + ")" : "") + "\n" +
+    "Scale limits: " + SCALE_MIN + " to " + SCALE_MAX + "\n" +
+    "Objects:      " + objects.map(o => o.name).join(", ") + "\n" +
+    "Video:        " + video.videoWidth + " x " + video.videoHeight;
+}
+
+loadDuck();                       // start downloading the duck right away (about 120 KB)
+requestAnimationFrame(frame);
+</script>
+</body>
+</html>
