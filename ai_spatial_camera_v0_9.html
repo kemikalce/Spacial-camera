@@ -1,0 +1,1250 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no">
+<title>AI Spatial Camera v0.9</title>
+<style>
+  html, body { margin:0; background:#111; color:#eee; font-family:sans-serif; overscroll-behavior:none; }
+  #stage { position:relative; margin:0 auto; width:100%; aspect-ratio:3/4; background:#000; overflow:hidden; }
+  #stage video, #stage canvas { position:absolute; inset:0; width:100%; height:100%; }
+  #video { object-fit:fill; }
+  #gl { touch-action:none; }
+  #ov { pointer-events:none; }
+  #hud { position:absolute; left:6px; top:6px; padding:4px 8px; border-radius:6px; background:rgba(0,0,0,.55);
+         font-size:12px; line-height:1.4; font-family:monospace; pointer-events:none; white-space:pre; }
+  #loadTag { position:absolute; left:6px; bottom:6px; right:6px; padding:4px 8px; border-radius:6px; background:rgba(0,0,0,.6);
+             font-size:12px; font-family:monospace; pointer-events:none; display:none; }
+  #startBtn { position:absolute; left:50%; top:50%; transform:translate(-50%,-50%); font-size:20px; padding:14px 26px;
+              border:0; border-radius:10px; background:#2a7; color:#fff; }
+  #panel { max-width:520px; margin:0 auto; padding:8px; padding-bottom:max(12px, env(safe-area-inset-bottom)); font-size:14px; }
+  #msg { color:#9f9; margin:4px 0 2px; min-height:18px; }
+  #selectedLabel { color:#bde2ff; background:#17212c; border-left:3px solid #42baff; border-radius:4px; padding:8px; margin:6px 0; font-weight:600; }
+  #saveStatus { color:#9cf; min-height:18px; font-size:12px; }
+  .control-row { display:flex; flex-wrap:wrap; gap:4px; }
+  .control-row button { flex:1 1 auto; }
+  button, select { min-height:40px; touch-action:manipulation; }
+  #objList button { min-width:44px; min-height:40px; }
+  @media (max-width:380px) { #panel { padding:6px; } button, select { font-size:14px; padding:7px 8px; } .item .nm { min-width:0; overflow-wrap:anywhere; } }
+  #modelMsg { color:#fc6; margin:2px 0 6px; min-height:18px; }
+  #modelMsg.err { color:#f88; }
+  #modelMsg.ok { color:#9cf; }
+  button, select { font-size:15px; padding:8px 10px; margin:3px 2px; }
+  .row { display:flex; align-items:center; gap:6px; margin:4px 0; }
+  .row input[type=range] { flex:1; }
+  details { background:#1c1c1c; border-radius:6px; padding:4px 8px; margin:6px 0; }
+  #stats { font-family:monospace; font-size:13px; line-height:1.5; background:#222; padding:8px; border-radius:6px; white-space:pre; }
+  #addMenu { display:none; background:#1c1c1c; border-radius:6px; padding:4px; margin:4px 0; }
+  #objList { background:#1c1c1c; border-radius:6px; padding:4px; margin:6px 0; }
+  .item { display:flex; align-items:center; gap:4px; padding:2px 4px; border-radius:6px; }
+  .item.sel { background:#24365f; }
+  .item .nm { flex:1; padding:8px 4px; }
+  .item button { margin:0; padding:6px 10px; }
+  .empty { color:#999; padding:6px; }
+  #panel { box-sizing:border-box; width:100%; }
+  #hud { box-sizing:border-box; max-width:88%; white-space:pre-wrap; overflow-wrap:anywhere; }
+  #stats { box-sizing:border-box; max-width:100%; white-space:pre-wrap; overflow-wrap:anywhere; word-break:break-word; }
+  #physicsBtn { border-color:#247f78; }
+</style>
+</head>
+<body>
+
+<div id="stage">
+  <video id="video" playsinline muted autoplay></video>
+  <canvas id="gl"></canvas>
+  <canvas id="ov"></canvas>
+  <div id="hud">Tap Start</div>
+  <div id="loadTag"></div>
+  <button id="startBtn">Start camera</button>
+</div>
+
+<div id="panel">
+  <div id="msg">Touch a shape to drag it. Pinch and release objects to interact with physics.</div>
+  <div id="modelMsg">Objects: starting...</div>
+  <div id="selectedLabel" aria-live="polite">Selected object: none</div>
+  <div id="saveStatus" aria-live="polite"></div>
+
+  <div class="control-row"><button id="addBtn">Add Object</button>
+  <button id="handBtn">Hand: ON</button>
+  <button id="camBtn">Camera: Front</button></div>
+  <div id="addMenu">
+    <button data-add="duck">Duck</button>
+    <button data-add="car">Sports car</button>
+    <button data-add="astro">Astronaut</button>
+    <button data-add="cube">Cube</button>
+    <button data-add="sphere">Sphere</button>
+    <button data-add="all3">All 3 models</button>
+  </div>
+
+  <div id="objList"></div>
+  <div class="control-row">
+    <button id="resetSelBtn">Reset selected</button>
+    <button id="cloneSelBtn">Clone selected</button>
+    <button id="resetBtn">Reset all</button>
+    <button id="clearBtn">Clear scene</button>
+  </div>
+  <div class="control-row">
+    <button id="physicsBtn" disabled>Physics: loading</button>
+    <button id="gravityBtn" disabled>Gravity: ON</button>
+    <button id="dropBtn" disabled>Drop object</button>
+    <button id="resetPhysicsBtn" disabled>Reset Physics</button>
+  </div>
+  <div class="control-row">
+    <button id="rotBtn">2-hand rotate: ON</button>
+    <button id="spinBtn">Spin: OFF</button>
+    <button id="ptsBtn">Points: ON</button>
+  </div>
+  <div class="control-row">
+    <button id="saveSceneBtn">Save Scene</button>
+    <button id="loadSceneBtn">Load Scene</button>
+    <button id="clearSavedBtn">Clear Saved Scene</button>
+  </div>
+
+  <details>
+    <summary>Settings and calibration</summary>
+    <div class="row">Hands to track
+      <select id="handsSel"><option value="2" selected>2 (scaling)</option><option value="1">1 (faster)</option></select>
+    </div>
+    <div class="row">Resolution
+      <select id="resSel"><option value="low" selected>Low (320x240)</option><option value="mid">Medium (640x480)</option></select>
+    </div>
+    <div class="row">Processor
+      <select id="delSel"><option value="GPU" selected>GPU</option><option value="CPU">CPU</option></select>
+    </div>
+    <div class="row">Detections/sec
+      <select id="fpsSel"><option value="10">10</option><option value="15" selected>15</option><option value="20">20</option><option value="30">30</option></select>
+    </div>
+    <div class="row">Grab below <input id="grabSl" type="range" min="0.10" max="0.60" step="0.01" value="0.30"><span id="grabVal">0.30</span></div>
+    <div class="row">Release above <input id="relSl" type="range" min="0.30" max="1.00" step="0.01" value="0.50"><span id="relVal">0.50</span></div>
+    <div class="row"><label><input type="checkbox" id="swapCb" checked> Swap Left/Right labels (untick if they look wrong)</label></div>
+  </details>
+
+  <div id="stats">Waiting...</div>
+</div>
+
+<!-- All three Three.js files come from the SAME version (r128). Never mix versions. -->
+<script src="https://cdn.jsdelivr.net/npm/three@0.128.0/build/three.min.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/three@0.128.0/examples/js/loaders/GLTFLoader.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/three@0.128.0/examples/js/loaders/DRACOLoader.js"></script>
+<script type="module">
+import { HandLandmarker, FilesetResolver } from "https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14/vision_bundle.mjs";
+
+const WASM  = "https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14/wasm";
+const MODEL = "https://storage.googleapis.com/mediapipe-models/hand_landmarker/hand_landmarker/float16/1/hand_landmarker.task";
+const DRACO_PATH = "https://cdn.jsdelivr.net/npm/three@0.128.0/examples/js/libs/draco/gltf/";
+
+/* ---- Models you can add. Each is downloaded ONCE, then copied for every extra instance. ---- */
+const ASSETS = {
+  duck:  { label: "Duck",       size: 1.6, url: "https://raw.githubusercontent.com/KhronosGroup/glTF-Sample-Assets/main/Models/Duck/glTF-Binary/Duck.glb" },
+  car:   { label: "Sports car", size: 1.9, alignLongX: true, url: "https://raw.githubusercontent.com/mrdoob/three.js/r128/examples/models/gltf/ferrari.glb" },
+  astro: { label: "Astronaut",  size: 1.9, url: "https://raw.githubusercontent.com/google/model-viewer/master/packages/shared-assets/models/Astronaut.glb" }
+};
+const MAX_TEX = 1024;                      // textures bigger than this are shrunk (saves phone memory)
+
+/* Tunable numbers */
+const SCALE_MIN = 0.3, SCALE_MAX = 3.0;
+const ROT_DEADZONE = 0.14;
+const TWO_MIN_DIST = 0.08;
+const LOST_MS = 400;
+const MATCH_MAX = 0.4;
+const HL_ONE = 0x2b55d6, HL_TWO = 0x1f9a50, HL_SEL = 0x142244;   // blue = held, green = two-hand, dim = selected
+
+const $ = id => document.getElementById(id);
+const stage = $("stage"), video = $("video"), glCanvas = $("gl"), ov = $("ov"), octx = ov.getContext("2d");
+const msgEl = $("msg"), hudEl = $("hud"), statsEl = $("stats"), modelEl = $("modelMsg"), loadTag = $("loadTag");
+const say = t => { msgEl.textContent = t; };
+const modelSay = (t, cls) => { modelEl.textContent = t; modelEl.className = cls || ""; };
+window.addEventListener("error", e => say("JS error: " + e.message));
+window.addEventListener("unhandledrejection", e => say("Error: " + ((e.reason && e.reason.message) || e.reason)));
+if (typeof THREE === "undefined") { say("Three.js failed to load. Check your internet connection and reload."); throw new Error("no THREE"); }
+
+/* ---------- STATE ---------- */
+let facing = "user", stream = null, camOn = false;
+let handOn = true, spinOn = false, showPts = true, rotOn = true;
+let landmarker = null, loadingModel = false, activeDelegate = "-";
+let lastVideoTime = -1, lastInfer = 0, lostAt = -99999;
+let inferMs = 0, avgMs = 0, detCount = 0, detFps = 0, detWinStart = performance.now();
+const grab = { obj: null, source: null, slot: null, pid: null, z: 0, offset: new THREE.Vector3() };
+const two = { active: false, obj: null, d0: 1, dSm: 1, angPrev: 0, cum: 0, rot: 0, startScale: 1, startQ: new THREE.Quaternion() };
+
+function newHand(id) {
+  return { id, active: false, seenNow: false, label: "?", lastSeen: 0, lm: null, pinched: false, justPinched: false, justReleased: false,
+           ratio: 0, pnx: 0, pny: 0, palm: { x: 0, y: 0 }, wrist: { x: 0, y: 0 } };
+}
+const hands = [newHand(0), newHand(1)];
+
+/* ---------- THREE SCENE ---------- */
+const renderer = new THREE.WebGLRenderer({ canvas: glCanvas, alpha: true, antialias: false });
+renderer.setClearColor(0x000000, 0);
+renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 1.25));
+renderer.outputEncoding = THREE.sRGBEncoding;
+const scene = new THREE.Scene();
+const cam = new THREE.PerspectiveCamera(50, 0.75, 0.1, 50);
+cam.position.set(0, 0, 6);
+scene.add(new THREE.AmbientLight(0xffffff, 0.8));
+const sun = new THREE.DirectionalLight(0xffffff, 0.9); sun.position.set(2, 3, 4); scene.add(sun);
+const fill = new THREE.DirectionalLight(0xffffff, 0.35); fill.position.set(-3, -1, 3); scene.add(fill);
+
+/* ---------- OBJECT REGISTRY ---------- */
+/* Every object = its own Group (the "root") + an entry in the registry.
+   Position / rotation / scale / highlight are applied to the ROOT only, so one object never moves another. */
+const registry = new Map();       // id -> { id, assetKey, name, root, radius }
+const objects = [];               // all roots (used for raycasting and per-frame smoothing)
+const counters = {};              // per-kind counters for unique IDs
+let selectedId = null;
+let selectionBox = null, selectionBoxRoot = null;
+const SCENE_KEY = "aiSpatialCamera.scene.v08";
+const SCENE_VERSION = 1;
+
+/*TEST-BEGIN*/
+function rootOf(n) {                      // a hit on any child mesh -> the interactive root that owns it
+  while (n && !n.userData.isRoot) n = n.parent;
+  return n || null;
+}
+function setHighlight(root, hex) {        // hex = colour to glow, or null to restore. Handles many child meshes and material arrays.
+  root.traverse(n => {
+    if (!n.isMesh) return;
+    const mats = Array.isArray(n.material) ? n.material : [n.material];
+    for (const m of mats) {
+      if (!m || !m.emissive) continue;
+      if (m.userData.emi0 === undefined) m.userData.emi0 = m.emissive.getHex();
+      m.emissive.setHex(hex === null ? m.userData.emi0 : hex);
+    }
+  });
+}
+function normalizeModel(model, targetSize) {   // scale so the longest side = targetSize, then centre on the origin
+  model.updateMatrixWorld(true);
+  const box = new THREE.Box3().setFromObject(model);
+  const size = box.getSize(new THREE.Vector3());
+  const maxDim = Math.max(size.x, size.y, size.z);
+  if (!isFinite(maxDim) || maxDim <= 0) throw new Error("model has no visible geometry");
+  model.scale.multiplyScalar(targetSize / maxDim);
+  model.updateMatrixWorld(true);
+  box.setFromObject(model);
+  model.position.sub(box.getCenter(new THREE.Vector3()));
+  model.updateMatrixWorld(true);
+  return maxDim;
+}
+function pick(x, y, tol) {                // recursive raycast: finds child meshes, returns the ROOT. Centre ray first.
+  const offs = [[0, 0], [tol, 0], [-tol, 0], [0, tol], [0, -tol]];
+  for (const [ox, oy] of offs) {
+    ray.setFromCamera(v2.set(x + ox, y + oy), cam);
+    const hits = ray.intersectObjects(objects, true);
+    for (const h of hits) { const r = rootOf(h.object); if (r) return r; }
+  }
+  return null;
+}
+function alignLongX(tpl) {                // if a model's long side points toward the camera, turn it sideways
+  const b = new THREE.Box3().setFromObject(tpl).getSize(new THREE.Vector3());
+  if (b.z > b.x * 1.2) tpl.rotation.y = Math.PI / 2;
+}
+function cloneInstance(template) {        // copy a loaded model for a new object. Geometry/textures are SHARED, materials are COPIED
+  const inst = template.clone(true);
+  const seen = new Map();
+  const dup = m => { if (!m) return m; if (!seen.has(m)) seen.set(m, m.clone()); return seen.get(m); };
+  inst.traverse(n => { if (n.isMesh) n.material = Array.isArray(n.material) ? n.material.map(dup) : dup(n.material); });
+  return inst;
+}
+function disposeInstance(root) {          // free this object's own materials (shared geometry/textures are kept for other copies)
+  const done = new Set();
+  root.traverse(n => {
+    if (!n.isMesh) return;
+    const mats = Array.isArray(n.material) ? n.material : [n.material];
+    for (const m of mats) if (m && !done.has(m)) { done.add(m); m.dispose(); }
+  });
+}
+function disposeTemplate(tpl) {           // free GPU copies of shared geometry and textures
+  const gs = new Set(), ms = new Set(), ts = new Set();
+  tpl.traverse(n => {
+    if (!n.isMesh) return;
+    gs.add(n.geometry);
+    for (const m of (Array.isArray(n.material) ? n.material : [n.material])) {
+      if (!m) continue; ms.add(m);
+      for (const k in m) { const v = m[k]; if (v && v.isTexture) ts.add(v); }
+    }
+  });
+  gs.forEach(g => g.dispose()); ms.forEach(m => m.dispose()); ts.forEach(t => t.dispose());
+}
+function placeFree(existing, r, spots, limX, limY) {   // first spot that does not overlap what is already there
+  for (const s of spots) {
+    if (Math.abs(s[0]) > limX || Math.abs(s[1]) > limY) continue;
+    let ok = true;
+    for (const e of existing) { if (Math.hypot(e.x - s[0], e.y - s[1]) < (e.r + r) * 0.85) { ok = false; break; } }
+    if (ok) return s;
+  }
+  return null;
+}
+/*TEST-END*/
+
+const clamp = (v, a, b) => Math.max(a, Math.min(b, v));
+const SPOTS = [[0, 1.7], [-1, -0.2], [1, -0.2], [0, -2.0], [-1, 1.9], [1, 1.9], [-1.2, -2.0], [1.2, -2.0], [0, 0.2]];   // tried in this order
+function visibleHalf(z) {                                  // half width / height visible at depth z
+  const hh = Math.tan(cam.fov * Math.PI / 360) * (cam.position.z - z);
+  return [hh * cam.aspect, hh];
+}
+function nextSpot(r) {
+  const [hw, hh] = visibleHalf(0);
+  const existing = objects.map(o => ({ x: o.userData.home.p.x, y: o.userData.home.p.y, r: o.userData.radius }));
+  let s = placeFree(existing, r, SPOTS, hw - r * 0.6, hh - r * 0.6);
+  if (!s) s = [(Math.random() * 2 - 1) * Math.max(0.5, hw - r), (Math.random() * 2 - 1) * Math.max(0.5, hh - r)];   // crowded: random spot
+  return s;
+}
+function clampToView(v) {                                  // keep an object's centre inside the visible area
+  const [hw, hh] = visibleHalf(v.z);
+  v.x = clamp(v.x, -hw * 0.92, hw * 0.92); v.y = clamp(v.y, -hh * 0.92, hh * 0.92);
+}
+
+/* Register a ready-made Group as an interactive object */
+function addEntry(kind, label, group, radius, rot, saved = null) {
+  counters[kind] = (counters[kind] || 0) + 1;
+  const n = counters[kind];
+  let id = saved && saved.id ? saved.id : kind + "-" + n;
+  if (registry.has(id)) id = kind + "-" + (counters[kind] + 1);
+  const match = id.match(new RegExp("^" + kind + "-(\\d+)$"));
+  if (match) counters[kind] = Math.max(counters[kind], Number(match[1]));
+  const name = saved && saved.name ? saved.name : (n === 1 ? label : label + " #" + n);
+  const spot = saved ? saved.position : nextSpot(radius);
+  group.userData.isRoot = true; group.userData.id = id; group.userData.radius = radius;
+  group.position.set(spot[0], spot[1], spot[2]);
+  group.rotation.set(...(saved ? saved.rotation : rot));
+  group.scale.setScalar(saved ? saved.scale : 1);
+  group.userData.target = group.position.clone();
+  group.userData.targetQ = group.quaternion.clone();
+  group.userData.targetScale = group.scale.x;
+  group.userData.home = { p: group.position.clone(), r: [group.rotation.x, group.rotation.y, group.rotation.z], s: group.scale.x };
+  group.name = name;
+  scene.add(group); objects.push(group);
+  registry.set(id, { id, kind, name, root: group, radius, assetKey: ASSETS[kind] ? kind : null });
+  if (physicsReady) createPhysicsBody(id);
+  updateList();
+  return id;
+}
+
+/* ---------- ASSET LOADING (download once, copy many) ---------- */
+const assetState = {};            // key -> { state:"idle|loading|ready", pct, template, refs, waiters }
+for (const k in ASSETS) assetState[k] = { state: "idle", pct: 0, template: null, refs: 0, waiters: [] };
+let gltfLoader = null;
+function getLoader() {
+  if (gltfLoader) return gltfLoader;
+  gltfLoader = new THREE.GLTFLoader();
+  if (THREE.DRACOLoader) {                                 // the sports car is Draco-compressed
+    const d = new THREE.DRACOLoader(); d.setDecoderPath(DRACO_PATH);
+    gltfLoader.setDRACOLoader(d);
+  }
+  return gltfLoader;
+}
+function refreshLoadTag() {
+  const parts = [];
+  for (const k in assetState) if (assetState[k].state === "loading") parts.push(ASSETS[k].label + " " + assetState[k].pct + "%");
+  loadTag.style.display = parts.length ? "block" : "none";
+  loadTag.textContent = "Loading: " + parts.join(", ");
+}
+function tidyMaterials(tpl) {              // no environment map here, so pure-metal paint would look black: soften it
+  tpl.traverse(n => {
+    if (!n.isMesh) return;
+    for (const m of (Array.isArray(n.material) ? n.material : [n.material])) {
+      if (m && m.metalness !== undefined && m.metalness > 0.4 && !m.envMap) m.metalness = 0.35;
+    }
+  });
+}
+function shrinkTextures(tpl) {             // cap texture size at MAX_TEX (a 2048 px texture costs ~4x the memory of 1024 px)
+  const cache = new Map();
+  tpl.traverse(n => {
+    if (!n.isMesh) return;
+    for (const m of (Array.isArray(n.material) ? n.material : [n.material])) {
+      if (!m) continue;
+      for (const k in m) {
+        const t = m[k];
+        if (!t || !t.isTexture || !t.image) continue;
+        try {
+          const img = t.image;
+          let c = cache.get(img);
+          if (!c) {
+            const w = img.width, h = img.height;
+            if (!w || !h || Math.max(w, h) <= MAX_TEX) continue;
+            const f = MAX_TEX / Math.max(w, h);
+            c = document.createElement("canvas"); c.width = Math.max(1, Math.round(w * f)); c.height = Math.max(1, Math.round(h * f));
+            c.getContext("2d").drawImage(img, 0, 0, c.width, c.height);
+            cache.set(img, c);
+            if (img.close) { try { img.close(); } catch (e2) { /* ignore */ } }    // free the big decoded copy
+          }
+          t.image = c; t.needsUpdate = true;
+        } catch (e) { /* keep the original texture if shrinking fails */ }
+      }
+    }
+  });
+}
+function requestAsset(key, onReady, onError = null) {      // onReady(template) is called when the model is available
+  const a = assetState[key], def = ASSETS[key];
+  if (a.state === "ready") { onReady(a.template); return; }
+  onReady.onError = onError;
+  a.waiters.push(onReady);
+  if (a.state === "loading") return;       // already downloading: just wait (no duplicate download)
+  a.state = "loading"; a.pct = 0; refreshLoadTag(); modelSay(def.label + ": loading...");
+  if (!THREE.GLTFLoader) { failAsset(key, "GLTFLoader did not load (check internet)"); return; }
+  const slow = setTimeout(() => { if (a.state === "loading") modelSay(def.label + ": still loading, slow connection..."); }, 15000);
+  a.slow = slow;
+  try {
+    getLoader().load(def.url,
+      gltf => {
+        clearTimeout(slow);
+        try {
+          const tpl = gltf.scene;
+          if (def.alignLongX) alignLongX(tpl);
+          normalizeModel(tpl, def.size); tidyMaterials(tpl); shrinkTextures(tpl);
+          let meshes = 0, tris = 0;
+          tpl.traverse(n => { if (n.isMesh) { meshes++; const g = n.geometry; tris += (g.index ? g.index.count : g.attributes.position.count) / 3; } });
+          a.template = tpl; a.state = "ready"; a.pct = 100; a.info = meshes + " meshes, " + Math.round(tris) + " triangles";
+          refreshLoadTag(); modelSay(def.label + " ready (" + a.info + ")", "ok");
+          const w = a.waiters; a.waiters = [];
+          w.forEach(f => f(tpl));
+        } catch (e) { failAsset(key, e.message); }
+      },
+      ev => { a.pct = (ev.lengthComputable && ev.total) ? Math.round(ev.loaded / ev.total * 100) : Math.min(99, Math.round(ev.loaded / 30000)); refreshLoadTag(); },
+      err => { clearTimeout(slow); failAsset(key, (err && err.message) || "download error"); }
+    );
+  } catch (e) { clearTimeout(slow); failAsset(key, e.message); }
+}
+function failAsset(key, msg) {
+  const a = assetState[key];
+  const waiters = a.waiters.slice();
+  a.state = "idle"; a.waiters = []; a.pct = 0; refreshLoadTag();
+  modelSay(ASSETS[key].label + " failed: " + msg + ". Other objects still work. Tap Add Object to retry.", "err");
+  waiters.forEach(fn => { if (fn.onError) fn.onError(msg); });
+}
+
+function buildModelInstance(key, tpl, saved = null) {
+  const inst = cloneInstance(tpl);
+  const root = new THREE.Group(); root.add(inst);
+  assetState[key].refs++;
+  return addEntry(key, ASSETS[key].label, root, ASSETS[key].size * 0.5, [0.12, 0.5, 0], saved);
+}
+function addModel(key) {
+  requestAsset(key, tpl => buildModelInstance(key, tpl), err => say("Could not add " + ASSETS[key].label + ": " + err));
+}
+function addPrimitive(kind, saved = null) {
+  const root = new THREE.Group();
+  if (kind === "cube") { root.add(new THREE.Mesh(new THREE.BoxGeometry(1, 1, 1), new THREE.MeshStandardMaterial({ color: 0xff6644, roughness: 0.5 }))); root.children[0].rotation.set(0.4, 0.6, 0); }
+  else root.add(new THREE.Mesh(new THREE.SphereGeometry(0.62, 24, 18), new THREE.MeshStandardMaterial({ color: 0x44aaff, roughness: 0.5 })));
+  addEntry(kind, kind === "cube" ? "Cube" : "Sphere", root, kind === "cube" ? 0.7 : 0.62, [0, 0, 0], saved);
+}
+function addKind(k) {
+  if (k === "all3") { addModel("duck"); addModel("car"); addModel("astro"); }
+  else if (ASSETS[k]) addModel(k);
+  else addPrimitive(k);
+}
+
+/* ---------- PHYSICS (Rapier 3D) ---------- */
+const RAPIER_URL = "https://cdn.jsdelivr.net/npm/@dimforge/rapier3d-compat@0.21.0/dist/rapier.mjs";
+const PHYSICS_DT = 1 / 60, MAX_FRAME_DELTA = 0.05, MAX_ACCUMULATED = 0.08;
+const FLOOR_TOP = -2.30, FLOOR_HALF = 0.12, PHYSICS_GRAVITY = 9.81;
+let RAPIER = null, physicsWorld = null, physicsReady = false, physicsOn = false, gravityOn = true, physicsFailed = false;
+let physicsAccumulator = 0, lastPhysicsTime = 0, floorBody = null, floorGrid = null;
+const physicsBodies = new Map(); // object id -> { body, collider, colliderScale, manipulating }
+const ZERO_V = { x: 0, y: 0, z: 0 };
+
+function updatePhysicsControls() {
+  const pb = $("physicsBtn"), gb = $("gravityBtn"), db = $("dropBtn"), rb = $("resetPhysicsBtn");
+  pb.textContent = physicsReady ? "Physics: " + (physicsOn ? "ON" : "OFF") : (physicsFailed ? "Physics: unavailable" : "Physics: loading");
+  pb.disabled = !physicsReady;
+  gb.textContent = "Gravity: " + (gravityOn ? "ON" : "OFF"); gb.disabled = !physicsReady;
+  db.disabled = !physicsReady || !(grab.obj || (selectedId && registry.has(selectedId)));
+  rb.disabled = !physicsReady;
+}
+function colliderDescription(entry, scale) {
+  let desc;
+  if (entry.kind === "sphere") desc = RAPIER.ColliderDesc.ball(0.62 * scale);
+  else if (entry.kind === "cube") desc = RAPIER.ColliderDesc.cuboid(0.5 * scale, 0.5 * scale, 0.5 * scale);
+  else {
+    const r = entry.radius * scale;
+    // Conservative low-cost cuboid approximation for the downloaded GLB models.
+    desc = RAPIER.ColliderDesc.cuboid(r * 0.95, r * 0.72, r * 0.72);
+  }
+  return desc.setDensity(entry.kind === "car" ? 0.8 : 1.0)
+    .setFriction(entry.kind === "sphere" ? 0.58 : 0.78)
+    .setRestitution(entry.kind === "sphere" ? 0.28 : 0.08);
+}
+function setBodyPose(body, p, q) {
+  body.setTranslation({ x: p.x, y: p.y, z: p.z }, true);
+  body.setRotation({ x: q.x, y: q.y, z: q.z, w: q.w }, true);
+}
+function createPhysicsBody(id) {
+  if (!physicsWorld || !RAPIER || physicsBodies.has(id)) return physicsBodies.get(id) || null;
+  const entry = registry.get(id); if (!entry) return null;
+  const root = entry.root, pos = root.userData.target, q = root.userData.targetQ;
+  const body = physicsWorld.createRigidBody(RAPIER.RigidBodyDesc.dynamic()
+    .setTranslation(pos.x, pos.y, pos.z)
+    .setRotation({ x: q.x, y: q.y, z: q.z, w: q.w })
+    .setLinearDamping(0.16).setAngularDamping(0.48).setCcdEnabled(true));
+  body.setGravityScale(gravityOn ? 1 : 0, true);
+  const scale = root.userData.targetScale;
+  const collider = physicsWorld.createCollider(colliderDescription(entry, scale), body);
+  const state = { body, collider, colliderScale: scale, manipulating: false };
+  physicsBodies.set(id, state);
+  return state;
+}
+function replacePhysicsCollider(id, scale) {
+  const state = physicsBodies.get(id), entry = registry.get(id);
+  if (!state || !entry || !physicsWorld || Math.abs(state.colliderScale - scale) < 0.015) return;
+  physicsWorld.removeCollider(state.collider, true);
+  state.collider = physicsWorld.createCollider(colliderDescription(entry, scale), state.body);
+  state.colliderScale = scale;
+}
+function removePhysicsBody(id) {
+  const state = physicsBodies.get(id);
+  if (!state) return;
+  if (physicsWorld) physicsWorld.removeRigidBody(state.body);
+  physicsBodies.delete(id);
+}
+function syncPhysicsEntry(id, root, resetVelocity = false) {
+  const state = physicsBodies.get(id); if (!state || !root) return;
+  setBodyPose(state.body, root.userData.target, root.userData.targetQ);
+  replacePhysicsCollider(id, root.userData.targetScale);
+  if (resetVelocity) { state.body.setLinvel(ZERO_V, true); state.body.setAngvel(ZERO_V, true); }
+}
+function beginPhysicsManipulation(root) {
+  const state = physicsBodies.get(root.userData.id);
+  if (!state) return;
+  state.manipulating = true;
+  if (physicsOn && RAPIER) {
+    state.body.setBodyType(RAPIER.RigidBodyType.KinematicPositionBased, true);
+    state.body.setNextKinematicTranslation({ x: root.position.x, y: root.position.y, z: root.position.z });
+    state.body.setNextKinematicRotation({ x: root.quaternion.x, y: root.quaternion.y, z: root.quaternion.z, w: root.quaternion.w });
+  }
+}
+function endPhysicsManipulation(root) {
+  const state = physicsBodies.get(root.userData.id);
+  if (!state || !RAPIER) return;
+  state.manipulating = false;
+  setBodyPose(state.body, root.userData.target, root.userData.targetQ);
+  replacePhysicsCollider(root.userData.id, root.userData.targetScale);
+  state.body.setLinvel(ZERO_V, true); state.body.setAngvel(ZERO_V, true);
+  state.body.setGravityScale(gravityOn ? 1 : 0, true);
+  state.body.setBodyType(RAPIER.RigidBodyType.Dynamic, true);
+  state.body.wakeUp();
+}
+function synchronizePhysicsFromScene(resetVelocity = true) {
+  for (const entry of registry.values()) {
+    const state = createPhysicsBody(entry.id); if (!state) continue;
+    const root = entry.root, p = root.position, q = root.quaternion;
+    setBodyPose(state.body, p, q);
+    replacePhysicsCollider(entry.id, root.scale.x);
+    state.body.setGravityScale(gravityOn ? 1 : 0, true);
+    state.manipulating = grab.obj === root;
+    state.body.setBodyType(state.manipulating ? RAPIER.RigidBodyType.KinematicPositionBased : RAPIER.RigidBodyType.Dynamic, true);
+    if (resetVelocity) { state.body.setLinvel(ZERO_V, true); state.body.setAngvel(ZERO_V, true); }
+  }
+}
+function setPhysicsEnabled(enabled) {
+  if (!physicsReady) return;
+  physicsOn = !!enabled; physicsAccumulator = 0; lastPhysicsTime = 0;
+  if (physicsOn) synchronizePhysicsFromScene(true);
+  updatePhysicsControls();
+  say(physicsOn ? "Physics enabled. Objects respond to gravity and collisions." : "Physics disabled. Direct hand and touch manipulation remains available.");
+}
+function setGravityEnabled(enabled) {
+  gravityOn = !!enabled;
+  for (const state of physicsBodies.values()) { state.body.setGravityScale(gravityOn ? 1 : 0, true); state.body.wakeUp(); }
+  updatePhysicsControls();
+  say(gravityOn ? "Gravity enabled." : "Gravity disabled. Collisions remain active.");
+}
+function dropObject() {
+  const root = grab.obj || (selectedId && registry.has(selectedId) ? registry.get(selectedId).root : null);
+  if (!root || !physicsReady) return;
+  if (two.active) endTwo(); else if (grab.obj === root) releaseGrab();
+  if (!physicsOn) setPhysicsEnabled(true);
+  const state = physicsBodies.get(root.userData.id);
+  if (state) {
+    state.manipulating = false;
+    setBodyPose(state.body, root.userData.target, root.userData.targetQ);
+    replacePhysicsCollider(root.userData.id, root.userData.targetScale);
+    state.body.setLinvel(ZERO_V, true); state.body.setAngvel(ZERO_V, true);
+    state.body.setGravityScale(gravityOn ? 1 : 0, true);
+    state.body.setBodyType(RAPIER.RigidBodyType.Dynamic, true); state.body.wakeUp();
+  }
+  say("Dropped " + root.name + ". Gravity and collisions will act on it.");
+}
+function resetPhysics() {
+  if (!physicsReady) return;
+  if (two.active) endTwo(); else if (grab.obj) releaseGrab();
+  physicsOn = true; physicsAccumulator = 0; lastPhysicsTime = 0;
+  synchronizePhysicsFromScene(true);
+  updatePhysicsControls();
+  say("Physics reset. Bodies were synchronized and velocities cleared.");
+}
+function stepPhysics(now) {
+  if (!physicsWorld || !physicsOn) return;
+  if (!lastPhysicsTime) lastPhysicsTime = now;
+  const delta = Math.min(MAX_FRAME_DELTA, Math.max(0, (now - lastPhysicsTime) / 1000));
+  lastPhysicsTime = now;
+  physicsAccumulator = Math.min(MAX_ACCUMULATED, physicsAccumulator + delta);
+  physicsWorld.timestep = PHYSICS_DT;
+  while (physicsAccumulator >= PHYSICS_DT) {
+    for (const entry of registry.values()) {
+      const state = physicsBodies.get(entry.id); if (!state) continue;
+      const root = entry.root;
+      if (state.manipulating && grab.obj === root) {
+        const p = root.userData.target, q = root.userData.targetQ;
+        state.body.setNextKinematicTranslation({ x: p.x, y: p.y, z: p.z });
+        state.body.setNextKinematicRotation({ x: q.x, y: q.y, z: q.z, w: q.w });
+      } else if (spinOn) state.body.setAngvel({ x: 0, y: 0.72, z: 0 }, true);
+    }
+    physicsWorld.step(); physicsAccumulator -= PHYSICS_DT;
+  }
+  for (const entry of registry.values()) {
+    const state = physicsBodies.get(entry.id); if (!state) continue;
+    const root = entry.root, p = state.body.translation(), q = state.body.rotation();
+    root.position.set(p.x, p.y, p.z); root.quaternion.set(q.x, q.y, q.z, q.w);
+    root.userData.target.copy(root.position); root.userData.targetQ.copy(root.quaternion);
+    if (Math.abs(root.scale.x - root.userData.targetScale) > 1e-4) root.scale.setScalar(root.scale.x + (root.userData.targetScale - root.scale.x) * 0.35);
+  }
+}
+async function initPhysics() {
+  updatePhysicsControls();
+  try {
+    const mod = await import(RAPIER_URL);
+    RAPIER = mod.default || mod;
+    await RAPIER.init();
+    physicsWorld = new RAPIER.World({ x: 0, y: gravityOn ? -PHYSICS_GRAVITY : 0, z: 0 });
+    physicsWorld.timestep = PHYSICS_DT; physicsWorld.numSolverIterations = 5;
+    floorBody = physicsWorld.createRigidBody(RAPIER.RigidBodyDesc.fixed().setTranslation(0, FLOOR_TOP - FLOOR_HALF, 0));
+    physicsWorld.createCollider(RAPIER.ColliderDesc.cuboid(24, FLOOR_HALF, 24).setFriction(0.9).setRestitution(0.04), floorBody);
+    floorGrid = new THREE.GridHelper(24, 24, 0x34515b, 0x24323a);
+    floorGrid.position.set(0, FLOOR_TOP + 0.006, 0); floorGrid.renderOrder = 0;
+    const mats = Array.isArray(floorGrid.material) ? floorGrid.material : [floorGrid.material];
+    mats.forEach(m => { m.transparent = true; m.opacity = 0.45; m.depthWrite = false; });
+    scene.add(floorGrid);
+    physicsReady = true; physicsFailed = false; physicsOn = true;
+    synchronizePhysicsFromScene(true); updatePhysicsControls();
+    say("Rapier physics ready. Pinch and release objects to drop them onto the virtual floor.");
+  } catch (e) {
+    physicsFailed = true; physicsReady = false; physicsOn = false; updatePhysicsControls();
+    say("Physics could not initialize: " + ((e && e.message) || e) + ". Existing direct manipulation is still available.");
+  }
+}
+function cloneSelected() {
+  const entry = selectedId && registry.get(selectedId); if (!entry) return;
+  if (ASSETS[entry.kind]) addModel(entry.kind); else addPrimitive(entry.kind);
+}
+
+/* ---------- SELECTION AND VISUAL STATE ---------- */
+function updateSelectionBox() {
+  const root = grab.obj || (selectedId && registry.has(selectedId) ? registry.get(selectedId).root : null);
+  if (root !== selectionBoxRoot) {
+    if (selectionBox) { scene.remove(selectionBox); selectionBox.geometry.dispose(); selectionBox.material.dispose(); selectionBox = null; }
+    selectionBoxRoot = root;
+    if (root) {
+      selectionBox = new THREE.BoxHelper(root, grab.obj === root ? (grab.source === "two" ? HL_TWO : HL_ONE) : 0x56c8ff);
+      selectionBox.material.depthTest = false; selectionBox.material.transparent = true; selectionBox.material.opacity = 0.95;
+      scene.add(selectionBox);
+    }
+  }
+  if (selectionBox && root) {
+    selectionBox.update();
+    selectionBox.material.color.setHex(grab.obj === root ? (grab.source === "two" ? HL_TWO : HL_ONE) : 0x56c8ff);
+  }
+}
+function refreshVisual(root) {
+  let hex = null;
+  if (grab.obj === root) hex = (grab.source === "two") ? HL_TWO : HL_ONE;
+  else if (selectedId === root.userData.id) hex = HL_SEL;
+  setHighlight(root, hex);
+  updateSelectionBox();
+}
+function selectId(id) {
+  // Selection is intentionally locked while a pointer or hand owns an object.
+  if (grab.obj && id !== selectedId) return;
+  if (selectedId === id) return;
+  const prev = selectedId ? registry.get(selectedId) : null;
+  selectedId = id;
+  if (prev) refreshVisual(prev.root);
+  const cur = id ? registry.get(id) : null;
+  if (cur) refreshVisual(cur.root);
+  updateList(); updateSelectionBox();
+}
+
+/* ---------- REMOVE / RESET / CLEAR ---------- */
+function resetRoot(o) {                    // puts ONE object (all its child meshes) back to its own home transform
+  if (grab.obj === o) { if (two.active) endTwo(); else releaseGrab(); }
+  const h = o.userData.home;
+  o.position.copy(h.p); o.userData.target.copy(h.p);
+  o.rotation.set(h.r[0], h.r[1], h.r[2]); o.userData.targetQ.copy(o.quaternion);
+  o.scale.setScalar(h.s); o.userData.targetScale = h.s;
+  syncPhysicsEntry(o.userData.id, o, true);
+}
+function removeId(id, keepTemplates) {
+  const e = registry.get(id);
+  if (!e) return;
+  const o = e.root;
+  if (grab.obj === o) { if (two.active) endTwo(); else releaseGrab(); }
+  if (selectedId === id) selectedId = null;
+  removePhysicsBody(id);
+  scene.remove(o);
+  const i = objects.indexOf(o); if (i >= 0) objects.splice(i, 1);
+  disposeInstance(o);                                       // its own materials
+  if (e.assetKey) {
+    const a = assetState[e.assetKey];
+    a.refs = Math.max(0, a.refs - 1);
+    if (a.refs === 0 && a.template) disposeTemplate(a.template);   // last copy gone: free GPU memory (data stays cached, no re-download)
+  } else {
+    o.traverse(n => { if (n.isMesh) n.geometry.dispose(); });      // primitives own their geometry
+  }
+  registry.delete(id);
+  if (selectionBoxRoot === o) updateSelectionBox();
+  updateList();
+}
+function clearScene() {
+  endTwo(); releaseGrab();
+  for (const id of Array.from(registry.keys())) removeId(id);
+  for (const k in assetState) { const a = assetState[k]; a.waiters = []; if (a.state === "ready") { a.template = null; a.state = "idle"; a.refs = 0; } }  // release cached model data too
+  selectedId = null; updateList(); updateSelectionBox();
+  modelSay("Scene cleared.");
+}
+
+/* ---------- OBJECT LIST UI ---------- */
+function updateList() {
+  const box = $("objList");
+  if (registry.size === 0) { box.innerHTML = '<div class="empty">No objects. Tap Add Object.</div>'; }
+  else {
+    box.innerHTML = "";
+    for (const e of registry.values()) {
+      const row = document.createElement("div");
+      row.className = "item" + (e.id === selectedId ? " sel" : "");
+      row.dataset.id = e.id;
+      const nm = document.createElement("span"); nm.className = "nm"; nm.textContent = (e.id === selectedId ? "\u25B6 " : "") + e.name; nm.dataset.act = "select";
+      const rs = document.createElement("button"); rs.textContent = "Reset"; rs.dataset.act = "reset";
+      const rm = document.createElement("button"); rm.textContent = "\u2715"; rm.dataset.act = "remove"; rm.title = "Remove";
+      row.append(nm, rs, rm); box.appendChild(row);
+    }
+  }
+  $("resetSelBtn").disabled = !selectedId;
+  $("cloneSelBtn").disabled = !selectedId;
+  const chosen = selectedId && registry.get(selectedId);
+  $("selectedLabel").textContent = "Selected object: " + (chosen ? chosen.name + " (" + chosen.kind + ")" : "none");
+  updatePhysicsControls();
+}
+$("objList").addEventListener("click", ev => {
+  const act = ev.target.dataset && ev.target.dataset.act; if (!act) return;
+  const id = ev.target.closest(".item").dataset.id, e = registry.get(id); if (!e) return;
+  if (act === "select") selectId(selectedId === id ? null : id);
+  else if (act === "reset") resetRoot(e.root);
+  else if (act === "remove") removeId(id);
+});
+$("addBtn").onclick = () => { const m = $("addMenu"); m.style.display = m.style.display === "block" ? "none" : "block"; };
+$("addMenu").addEventListener("click", ev => { const k = ev.target.dataset && ev.target.dataset.add; if (k) { addKind(k); $("addMenu").style.display = "none"; } });
+$("resetSelBtn").onclick = () => { const e = selectedId && registry.get(selectedId); if (e) resetRoot(e.root); };
+$("resetBtn").onclick = () => { endTwo(); releaseGrab(); objects.forEach(resetRoot); };
+$("clearBtn").onclick = () => { if (registry.size === 0) return; if (confirm("Remove ALL objects from the scene?")) clearScene(); };
+$("cloneSelBtn").onclick = cloneSelected;
+
+/* ---------- LAYOUT ---------- */
+function layout() {
+  const vw = video.videoWidth, vh = video.videoHeight;
+  const ar = (vw && vh) ? vw / vh : (innerHeight > innerWidth ? 3 / 4 : 4 / 3);
+  stage.style.width = Math.min(innerWidth, innerHeight * 0.68 * ar) + "px";
+  stage.style.aspectRatio = String(ar);
+  const w = stage.clientWidth, h = stage.clientHeight;
+  renderer.setSize(w, h, false);
+  cam.aspect = w / h; cam.updateProjectionMatrix();
+  ov.width = w; ov.height = h;
+}
+addEventListener("resize", layout);
+addEventListener("orientationchange", () => setTimeout(layout, 300));
+layout();
+
+/* ---------- GRAB / MOVE / RELEASE ---------- */
+const ray = new THREE.Raycaster(), v2 = new THREE.Vector2(), plane = new THREE.Plane(new THREE.Vector3(0, 0, 1), 0);
+const tmp = new THREE.Vector3(), hitV = new THREE.Vector3(), Z_AXIS = new THREE.Vector3(0, 0, 1), qz = new THREE.Quaternion();
+const spinQ = new THREE.Quaternion().setFromAxisAngle(new THREE.Vector3(0, 1, 0), 0.012);
+const aspect = () => (video.videoWidth / video.videoHeight) || 1;
+function planeHit(x, y) { ray.setFromCamera(v2.set(x, y), cam); return ray.ray.intersectPlane(plane, hitV); }
+
+function tryGrab(source, x, y, slot) {
+  if (grab.obj) return;
+  const o = pick(x, y, source === "hand" ? 0.08 : 0.04);
+  if (!o) return;
+  // Anchor to the currently rendered pose, not a lagging target: this avoids a first-frame jump.
+  o.userData.target.copy(o.position);
+  o.userData.targetQ.copy(o.quaternion); o.userData.targetScale = o.scale.x;
+  plane.constant = -o.position.z;
+  const hit = planeHit(x, y);
+  if (!hit) return;
+  const previousSelection = selectedId && registry.get(selectedId);
+  grab.obj = o; grab.source = source; grab.slot = (slot === undefined ? null : slot); grab.z = o.position.z;
+  grab.offset.copy(o.position).sub(hit);
+  beginPhysicsManipulation(o);
+  selectedId = o.userData.id;
+  if (previousSelection && previousSelection.root !== o) refreshVisual(previousSelection.root);
+  updateList(); refreshVisual(o);
+}
+function moveGrab(x, y) {
+  if (!grab.obj) return;
+  plane.constant = -grab.z;
+  const hit = planeHit(x, y);
+  if (!hit) return;
+  tmp.copy(hit).add(grab.offset); tmp.z = grab.z; clampToView(tmp);
+  grab.obj.userData.target.copy(tmp);                       // only the grabbed object's target changes
+}
+function releaseGrab() {
+  const o = grab.obj;
+  if (o) endPhysicsManipulation(o);
+  grab.obj = null; grab.source = null; grab.slot = null; grab.pid = null;
+  if (o) refreshVisual(o);
+  updateSelectionBox();
+}
+
+/* ---------- TOUCH FALLBACK ---------- */
+function ptrNdc(e) {
+  const r = glCanvas.getBoundingClientRect();
+  return [((e.clientX - r.left) / r.width) * 2 - 1, 1 - ((e.clientY - r.top) / r.height) * 2];
+}
+glCanvas.addEventListener("pointerdown", e => {
+  if (grab.obj) return;
+  const [x, y] = ptrNdc(e);
+  tryGrab("touch", x, y);
+  if (grab.obj) { grab.pid = e.pointerId; glCanvas.setPointerCapture(e.pointerId); }
+  else selectId(null);                                      // tap on empty background clears the selection
+});
+glCanvas.addEventListener("pointermove", e => {
+  if (grab.source === "touch" && e.pointerId === grab.pid) { const [x, y] = ptrNdc(e); moveGrab(x, y); }
+});
+const touchEnd = e => { if (grab.source === "touch" && e.pointerId === grab.pid) releaseGrab(); };
+glCanvas.addEventListener("pointerup", touchEnd);
+glCanvas.addEventListener("pointercancel", touchEnd);
+
+/* ---------- TWO-HAND MODE (target is locked when it starts) ---------- */
+function twoMetrics() {
+  const a = hands[0].palm, b = hands[1].palm, ar = aspect();
+  const dx = (b.x - a.x) * ar, dy = b.y - a.y;
+  return { dist: Math.hypot(dx, dy), ang: Math.atan2(dy, dx),
+           nx: clamp(((a.x + b.x) / 2) * 2 - 1, -0.98, 0.98), ny: clamp(1 - ((a.y + b.y) / 2) * 2, -0.98, 0.98) };
+}
+function tryStartTwo() {
+  const m = twoMetrics();
+  if (m.dist < TWO_MIN_DIST) { say("Hands too close. Spread them a little, then pinch with both."); return; }
+  let o = (grab.source === "hand") ? grab.obj : pick(m.nx, m.ny, 0.1);       // held object, else the object between the hands
+  if (!o && selectedId && registry.has(selectedId)) o = registry.get(selectedId).root;   // else the currently selected object
+  if (!o) return;
+  const prev = grab.obj;
+  const previousSelection = selectedId && registry.get(selectedId);
+  // Re-anchor from the object's actual pose when entering two-hand mode.
+  o.userData.target.copy(o.position); o.userData.targetQ.copy(o.quaternion); o.userData.targetScale = o.scale.x;
+  plane.constant = -o.position.z;
+  const stableHit = planeHit(m.nx, m.ny);
+  if (!stableHit) return;
+  grab.obj = o; grab.source = "two"; grab.slot = null; grab.z = o.position.z;
+  grab.offset.copy(o.position).sub(stableHit);
+  beginPhysicsManipulation(o);
+  if (prev && prev !== o) refreshVisual(prev);
+  if (previousSelection && previousSelection.root !== o && previousSelection.root !== prev) refreshVisual(previousSelection.root);
+  selectedId = o.userData.id; updateList(); refreshVisual(o);
+  two.active = true; two.obj = o;
+  two.d0 = m.dist; two.dSm = m.dist; two.angPrev = m.ang; two.cum = 0; two.rot = 0;
+  two.startScale = o.userData.targetScale;
+  two.startQ.copy(o.userData.targetQ);
+}
+function updateTwo() {
+  const o = two.obj, m = twoMetrics();
+  two.dSm += (m.dist - two.dSm) * 0.28;
+  o.userData.targetScale = clamp(two.startScale * (two.dSm / two.d0), SCALE_MIN, SCALE_MAX);   // this object only
+  let d = m.ang - two.angPrev;
+  if (d > Math.PI) d -= 2 * Math.PI; else if (d < -Math.PI) d += 2 * Math.PI;
+  two.angPrev = m.ang; two.cum += d;
+  if (rotOn) {
+    const c = two.cum;
+    two.rot = Math.abs(c) < ROT_DEADZONE ? 0 : c - Math.sign(c) * ROT_DEADZONE;
+    qz.setFromAxisAngle(Z_AXIS, -two.rot);
+    o.userData.targetQ.copy(two.startQ).premultiply(qz);
+  }
+  plane.constant = -grab.z;
+  const hit = planeHit(m.nx, m.ny);
+  if (hit) { tmp.copy(hit).add(grab.offset); tmp.z = grab.z; clampToView(tmp); o.userData.target.copy(tmp); }
+}
+function endTwo() {
+  if (!two.active) return;
+  two.active = false; two.obj = null; two.rot = 0;
+  releaseGrab();
+}
+
+/* ---------- HAND TRACKING ---------- */
+const LINKS = [[0,1],[1,2],[2,3],[3,4],[0,5],[5,6],[6,7],[7,8],[5,9],[9,10],[10,11],[11,12],
+  [9,13],[13,14],[14,15],[15,16],[13,17],[17,18],[18,19],[19,20],[0,17]];
+const COLORS = ["#0f0", "#fd0"];
+const unm = x => (facing === "user" ? 1 - x : x);
+
+async function makeLandmarker(delegate, n) {
+  const fileset = await FilesetResolver.forVisionTasks(WASM);
+  return HandLandmarker.createFromOptions(fileset, {
+    baseOptions: { modelAssetPath: MODEL, delegate }, runningMode: "VIDEO", numHands: n
+  });
+}
+async function ensureLandmarker() {
+  if (loadingModel) return;
+  loadingModel = true; dropAll(performance.now(), true);
+  if (landmarker) { landmarker.close(); landmarker = null; }
+  const want = $("delSel").value, n = +$("handsSel").value;
+  try {
+    say("Loading hand model (needs internet the first time)...");
+    try { landmarker = await makeLandmarker(want, n); activeDelegate = want; }
+    catch (e) {
+      if (want !== "GPU") throw e;
+      landmarker = await makeLandmarker("CPU", n); activeDelegate = "CPU (GPU failed)";
+    }
+    say(n === 2 ? "Ready. Pinch an object to move it; pinch with both hands to scale and rotate it." : "Ready (1 hand). Pinch over an object.");
+  } catch (e) {
+    landmarker = null; handOn = false; $("handBtn").textContent = "Hand: OFF";
+    say("Hand model failed: " + e.message + ". Touch still works.");
+  }
+  loadingModel = false;
+}
+
+function dropHand(h, t, quiet) {
+  if (two.active) endTwo();
+  if (grab.source === "hand" && grab.slot === h.id) releaseGrab();
+  if (h.active && !quiet) lostAt = t;
+  h.active = false; h.pinched = false; h.lm = null; h.justPinched = h.justReleased = false;
+}
+function dropAll(t, quiet) { for (const h of hands) dropHand(h, t, quiet); }
+
+function assignSlots(dets) {
+  const ar = aspect(), out = dets.map(() => -1), used = [false, false], pairs = [];
+  dets.forEach((d, i) => hands.forEach(h => {
+    if (h.active) { const c = Math.hypot((d.wrist.x - h.wrist.x) * ar, d.wrist.y - h.wrist.y); if (c <= MATCH_MAX) pairs.push([c, i, h.id]); }
+  }));
+  pairs.sort((a, b) => a[0] - b[0]);
+  for (const [, i, j] of pairs) if (out[i] < 0 && !used[j]) { out[i] = j; used[j] = true; }
+  dets.forEach((d, i) => {
+    if (out[i] >= 0) return;
+    let j = hands.findIndex((h, k) => !used[k] && !h.active);
+    if (j < 0) j = hands.findIndex((h, k) => !used[k]);
+    if (j >= 0) { out[i] = j; used[j] = true; if (hands[j].active) dropHand(hands[j], performance.now(), true); }
+  });
+  return out;
+}
+
+function updateHand(h, det, t) {
+  const lm = det.lm;
+  h.active = true; h.seenNow = true; h.lastSeen = t; h.lm = lm; h.label = det.label;
+  h.wrist.x = lm[0].x; h.wrist.y = lm[0].y;
+  const ar = aspect(), a = lm[4], b = lm[8], mc = lm[9];
+  const d = Math.hypot((a.x - b.x) * ar, a.y - b.y);
+  const size = Math.hypot((lm[0].x - mc.x) * ar, lm[0].y - mc.y) || 1e-6;
+  h.ratio = d / size;
+  const mx = unm((a.x + b.x) / 2), my = (a.y + b.y) / 2;
+  if (!h.pinched) { h.spx = mx; h.spy = my; }
+  else { h.spx += (mx - h.spx) * 0.6; h.spy += (my - h.spy) * 0.6; }
+  h.pnx = clamp(h.spx * 2 - 1, -0.98, 0.98); h.pny = clamp(1 - h.spy * 2, -0.98, 0.98);
+  let px = 0, py = 0;
+  for (const i of [0, 5, 9, 13, 17]) { px += lm[i].x; py += lm[i].y; }
+  h.palm.x = unm(px / 5); h.palm.y = py / 5;
+  const gT = +$("grabSl").value, rT = Math.max(+$("relSl").value, gT + 0.08);
+  const was = h.pinched;
+  if (!was && h.ratio < gT) h.pinched = true; else if (was && h.ratio > rT) h.pinched = false;
+  h.justPinched = !was && h.pinched; h.justReleased = was && !h.pinched;
+}
+
+function onHands(res, t) {
+  octx.clearRect(0, 0, ov.width, ov.height);
+  for (const h of hands) { h.seenNow = false; h.justPinched = h.justReleased = false; }
+
+  const cats = res.handedness || res.handednesses || [];
+  const dets = (res.landmarks || []).map((lm, i) => ({
+    lm, wrist: { x: lm[0].x, y: lm[0].y }, label: (cats[i] && cats[i][0] && cats[i][0].categoryName) || "?"
+  }));
+  dets.sort((p, q) => unm(p.wrist.x) - unm(q.wrist.x));
+  const slots = assignSlots(dets);
+  dets.forEach((d, i) => { if (slots[i] >= 0) updateHand(hands[slots[i]], d, t); });
+  for (const h of hands) if (h.active && !h.seenNow && t - h.lastSeen > LOST_MS) dropHand(h, t);
+
+  const A = hands[0], B = hands[1], both = A.active && B.active;
+  if (two.active) {
+    if (!(both && A.pinched && B.pinched)) endTwo(); else updateTwo();
+  } else {
+    for (const h of hands) if (h.justReleased && grab.source === "hand" && grab.slot === h.id) releaseGrab();
+    for (const h of hands) if (h.justPinched && !grab.obj) tryGrab("hand", h.pnx, h.pny, h.id);
+    if (grab.source === "hand") { const o = hands[grab.slot]; if (o.active && o.pinched) moveGrab(o.pnx, o.pny); }
+    if (both && A.pinched && B.pinched && (A.justPinched || B.justPinched) && grab.source !== "touch") tryStartTwo();
+  }
+  drawHands();
+}
+
+function drawHands() {
+  const W = ov.width, H = ov.height;
+  for (const h of hands) {
+    if (!h.active || !h.seenNow) continue;
+    const lm = h.lm, X = p => unm(p.x) * W, Y = p => p.y * H;
+    if (showPts) {
+      octx.strokeStyle = COLORS[h.id]; octx.lineWidth = 2; octx.beginPath();
+      for (const [i, j] of LINKS) { octx.moveTo(X(lm[i]), Y(lm[i])); octx.lineTo(X(lm[j]), Y(lm[j])); }
+      octx.stroke();
+      octx.fillStyle = "#f33"; octx.beginPath();
+      for (let i = 0; i < 21; i++) octx.rect(X(lm[i]) - 2, Y(lm[i]) - 2, 4, 4);
+      octx.fill();
+    }
+    octx.strokeStyle = h.pinched ? "#f0f" : "#0ff"; octx.lineWidth = 3;
+    octx.beginPath(); octx.arc(h.spx * W, h.spy * H, 12, 0, 6.283); octx.stroke();
+  }
+  if (two.active) {
+    octx.strokeStyle = "#2f8"; octx.lineWidth = 4; octx.beginPath();
+    octx.moveTo(hands[0].palm.x * W, hands[0].palm.y * H); octx.lineTo(hands[1].palm.x * W, hands[1].palm.y * H); octx.stroke();
+  }
+}
+
+/* ---------- SCENE PERSISTENCE ---------- */
+function snapshotScene() {
+  const records = [];
+  for (const e of registry.values()) {
+    const o = e.root, p = o.userData.target, eu = new THREE.Euler().setFromQuaternion(o.userData.targetQ, "XYZ");
+    records.push({ id: e.id, kind: e.kind, name: e.name,
+      position: [p.x, p.y, p.z], rotation: [eu.x, eu.y, eu.z], scale: o.userData.targetScale });
+  }
+  return { version: SCENE_VERSION, savedAt: new Date().toISOString(), selectedId, objects: records };
+}
+function validateScene(data) {
+  if (!data || typeof data !== "object" || data.version !== SCENE_VERSION || !Array.isArray(data.objects) || data.objects.length > 50) throw new Error("Unsupported or invalid saved scene format.");
+  const ids = new Set(), validKinds = new Set(["duck", "car", "astro", "cube", "sphere"]);
+  const objects = data.objects.map((o, i) => {
+    if (!o || typeof o !== "object" || !validKinds.has(o.kind)) throw new Error("Object " + (i + 1) + " has an unknown type.");
+    if (typeof o.id !== "string" || !/^[A-Za-z0-9_-]{1,64}$/.test(o.id) || ids.has(o.id)) throw new Error("Object " + (i + 1) + " has an invalid or duplicate identifier.");
+    ids.add(o.id);
+    const validVec = (v, max) => Array.isArray(v) && v.length === 3 && v.every(n => typeof n === "number" && Number.isFinite(n) && Math.abs(n) <= max);
+    if (!validVec(o.position, 50) || !validVec(o.rotation, 1000)) throw new Error("Object " + o.id + " has invalid transform values.");
+    if (typeof o.scale !== "number" || !Number.isFinite(o.scale) || o.scale < SCALE_MIN || o.scale > SCALE_MAX) throw new Error("Object " + o.id + " has an invalid scale.");
+    return { id: o.id, kind: o.kind, name: typeof o.name === "string" ? o.name.slice(0, 80) : o.kind,
+      position: o.position.slice(), rotation: o.rotation.slice(), scale: o.scale };
+  });
+  return { version: SCENE_VERSION, selectedId: typeof data.selectedId === "string" && ids.has(data.selectedId) ? data.selectedId : null, objects };
+}
+function readStoredScene() {
+  const raw = localStorage.getItem(SCENE_KEY);
+  if (!raw) return null;
+  return validateScene(JSON.parse(raw));
+}
+function saveScene() {
+  try {
+    const data = snapshotScene();
+    localStorage.setItem(SCENE_KEY, JSON.stringify(data));
+    $("saveStatus").textContent = "Saved " + data.objects.length + " object(s) on this device.";
+    say("Scene saved to this browser.");
+  } catch (e) {
+    $("saveStatus").textContent = "Save failed: " + e.message;
+    say("Could not save scene. Browser storage may be unavailable or full.");
+  }
+}
+async function restoreScene(data, sourceLabel = "Saved") {
+  let validated;
+  try { validated = validateScene(data); }
+  catch (e) { $("saveStatus").textContent = "Load failed: " + e.message; say("Saved scene was rejected; current scene was kept."); return false; }
+  clearScene();
+  const errors = [];
+  await Promise.all(validated.objects.map(rec => new Promise(resolve => {
+    if (ASSETS[rec.kind]) {
+      const ready = tpl => { try { buildModelInstance(rec.kind, tpl, rec); resolve(); } catch (e) { errors.push(rec.name + ": " + e.message); resolve(); } };
+      requestAsset(rec.kind, ready, err => { errors.push(rec.name + ": " + err); resolve(); });
+    } else {
+      try { addPrimitive(rec.kind, rec); } catch (e) { errors.push(rec.name + ": " + e.message); }
+      resolve();
+    }
+  })));
+  selectedId = validated.selectedId && registry.has(validated.selectedId) ? validated.selectedId : null;
+  updateList();
+  for (const e of registry.values()) refreshVisual(e.root);
+  updateSelectionBox();
+  if (errors.length) {
+    $("saveStatus").textContent = "Loaded " + registry.size + " object(s); " + errors.length + " could not be restored.";
+    say("Scene partially loaded. Failed model(s): " + errors.join("; "));
+  } else {
+    $("saveStatus").textContent = "Loaded " + registry.size + " object(s).";
+    say("Scene loaded successfully.");
+  }
+  return errors.length === 0;
+}
+async function loadSavedScene(automatic = false) {
+  let data;
+  try { data = readStoredScene(); }
+  catch (e) {
+    $("saveStatus").textContent = "Load failed: " + e.message;
+    if (automatic) say("Saved scene is invalid or unavailable; starting a new scene.");
+    else say("Could not load saved scene: " + e.message);
+    return false;
+  }
+  if (!data) {
+    if (!automatic) say("No saved scene found on this device.");
+    return false;
+  }
+  if (!automatic) say("Loading saved scene...");
+  return restoreScene(data, "Saved");
+}
+
+/* ---------- CAMERA ---------- */
+function stopStream() { if (stream) stream.getTracks().forEach(t => t.stop()); stream = null; }
+async function startCamera() {
+  stopStream();
+  const low = $("resSel").value === "low";
+  let w = low ? 320 : 640, h = low ? 240 : 480;
+  if (innerHeight > innerWidth) [w, h] = [h, w];
+  stream = await navigator.mediaDevices.getUserMedia({
+    audio: false, video: { facingMode: { ideal: facing }, width: { ideal: w }, height: { ideal: h }, frameRate: { ideal: 30 } }
+  });
+  video.srcObject = stream;
+  await video.play();
+  video.style.transform = facing === "user" ? "scaleX(-1)" : "none";
+  lastVideoTime = -1; camOn = true;
+  layout();
+}
+function cameraError(e) {
+  const n = e && e.name;
+  if (n === "NotAllowedError") say("Camera blocked. In Chrome tap the lock icon by the address bar, open Permissions, allow Camera, then reload. Touch still works.");
+  else if (n === "NotReadableError") say("Camera is busy. Close other apps or tabs using it, then try again.");
+  else if (n === "NotFoundError" || n === "OverconstrainedError") say("No matching camera found (" + n + "). Try the other camera.");
+  else say("Camera error: " + ((e && e.message) || e));
+}
+
+/* ---------- BUTTONS ---------- */
+$("startBtn").onclick = async () => {
+  $("startBtn").disabled = true;
+  try { say("Starting camera..."); await startCamera(); }
+  catch (e) { cameraError(e); $("startBtn").disabled = false; return; }
+  $("startBtn").style.display = "none";
+  if (handOn) await ensureLandmarker(); else say("Camera on. Hand tracking is OFF.");
+};
+$("handBtn").onclick = async () => {
+  handOn = !handOn;
+  $("handBtn").textContent = "Hand: " + (handOn ? "ON" : "OFF");
+  if (!handOn) { dropAll(performance.now(), true); octx.clearRect(0, 0, ov.width, ov.height); }
+  else if (!landmarker) await ensureLandmarker();
+};
+$("camBtn").onclick = async () => {
+  facing = facing === "user" ? "environment" : "user";
+  $("camBtn").textContent = "Camera: " + (facing === "user" ? "Front" : "Rear");
+  dropAll(performance.now(), true);
+  if (camOn) { try { await startCamera(); } catch (e) { cameraError(e); } }
+};
+$("rotBtn").onclick = () => { rotOn = !rotOn; $("rotBtn").textContent = "2-hand rotate: " + (rotOn ? "ON" : "OFF"); };
+$("spinBtn").onclick = () => { spinOn = !spinOn; $("spinBtn").textContent = "Spin: " + (spinOn ? "ON" : "OFF"); };
+$("ptsBtn").onclick = () => { showPts = !showPts; $("ptsBtn").textContent = "Points: " + (showPts ? "ON" : "OFF"); };
+$("physicsBtn").onclick = () => setPhysicsEnabled(!physicsOn);
+$("gravityBtn").onclick = () => setGravityEnabled(!gravityOn);
+$("dropBtn").onclick = dropObject;
+$("resetPhysicsBtn").onclick = resetPhysics;
+$("saveSceneBtn").onclick = saveScene;
+$("loadSceneBtn").onclick = () => loadSavedScene(false);
+$("clearSavedBtn").onclick = () => {
+  try {
+    if (!localStorage.getItem(SCENE_KEY)) { say("There is no saved scene to clear."); return; }
+    if (confirm("Permanently clear the saved scene from this browser? The current scene will not be changed.")) {
+      localStorage.removeItem(SCENE_KEY); $("saveStatus").textContent = "Saved scene cleared from this device."; say("Saved scene cleared.");
+    }
+  } catch (e) { say("Could not access browser storage: " + e.message); }
+};
+$("resSel").onchange = async () => { if (camOn) { try { await startCamera(); } catch (e) { cameraError(e); } } };
+$("delSel").onchange = async () => { if (handOn && camOn) await ensureLandmarker(); };
+$("handsSel").onchange = async () => { if (handOn && camOn) await ensureLandmarker(); };
+$("grabSl").oninput = () => { $("grabVal").textContent = (+$("grabSl").value).toFixed(2); };
+$("relSl").oninput  = () => { $("relVal").textContent  = (+$("relSl").value).toFixed(2); };
+
+/* ---------- MAIN LOOP ---------- */
+let frames = 0, renderFps = 0, fpsWin = performance.now(), statT = 0;
+function frame() {
+  requestAnimationFrame(frame);
+  const now = performance.now();
+
+  if (handOn && landmarker && !loadingModel && camOn && video.readyState >= 2 &&
+      video.currentTime !== lastVideoTime && now - lastInfer >= 1000 / Number($("fpsSel").value)) {
+    lastVideoTime = video.currentTime; lastInfer = now;
+    const t0 = performance.now();
+    try {
+      const res = landmarker.detectForVideo(video, t0);
+      inferMs = performance.now() - t0;
+      avgMs = avgMs ? avgMs * 0.9 + inferMs * 0.1 : inferMs;
+      detCount++;
+      onHands(res, t0);
+    } catch (e) {
+      say("Detection error: " + e.message); handOn = false; $("handBtn").textContent = "Hand: OFF"; dropAll(now, true);
+    }
+  }
+  if (now - lastInfer > 1200 && (hands[0].active || hands[1].active)) dropAll(now);
+
+  if (physicsReady && physicsOn) {
+    try { stepPhysics(now); }
+    catch (e) {
+      physicsOn = false; updatePhysicsControls();
+      say("Physics step failed: " + ((e && e.message) || e) + ". Physics paused; direct manipulation remains available.");
+      for (const o of objects) { o.position.lerp(o.userData.target, 0.35); o.quaternion.slerp(o.userData.targetQ, 0.35); }
+    }
+  } else {
+    for (const o of objects) {                      // v0.8 direct-manipulation fallback
+      o.position.lerp(o.userData.target, 0.35);
+      o.quaternion.slerp(o.userData.targetQ, 0.35);
+      o.scale.setScalar(o.scale.x + (o.userData.targetScale - o.scale.x) * 0.35);
+      if (spinOn && o !== grab.obj) { o.quaternion.multiply(spinQ); o.userData.targetQ.multiply(spinQ); }
+    }
+  }
+  if (selectionBox) selectionBox.update();
+  renderer.render(scene, cam);
+
+  frames++;
+  if (now - fpsWin >= 1000) {
+    renderFps = frames * 1000 / (now - fpsWin); detFps = detCount * 1000 / (now - detWinStart);
+    frames = 0; detCount = 0; fpsWin = now; detWinStart = now;
+  }
+  if (now - statT > 250) { statT = now; updateStats(now); }
+}
+
+function dispLabel(h) {
+  if (h.label === "?") return "?";
+  return $("swapCb").checked ? (h.label === "Left" ? "Right" : "Left") : h.label;
+}
+function updateStats(now) {
+  const act = hands.filter(h => h.active);
+  const hasL = act.some(h => dispLabel(h) === "Left"), hasR = act.some(h => dispLabel(h) === "Right");
+  let l1;
+  if (!handOn) l1 = "Hand tracking OFF";
+  else if (!camOn) l1 = "Camera off";
+  else if (act.length === 0) l1 = (now - lostAt < 3000) ? "Hand tracking lost" : "No hand detected";
+  else l1 = act.length === 1 ? "One hand detected" : "Two hands detected";
+  let l2 = "Mode: ";
+  if (two.active) {
+    const s = two.obj.userData.targetScale;
+    l2 += "Scaling " + two.obj.name + "  x" + s.toFixed(2) + (s <= SCALE_MIN + 0.01 ? " (min)" : s >= SCALE_MAX - 0.01 ? " (max)" : "");
+    l2 += (rotOn && two.rot !== 0) ? "\nRotating object " + Math.round(-two.rot * 180 / Math.PI) + " deg" : "";
+  } else if (grab.obj) l2 += "Holding: " + grab.obj.name + " (" + grab.source + ")";
+  else if (selectedId && registry.has(selectedId)) l2 += "Selected: " + registry.get(selectedId).name;
+  else l2 += "none";
+  hudEl.textContent = l1 + "\nLeft: " + (hasL ? "tracked" : "-") + "   Right: " + (hasR ? "tracked" : "-") + "\n" + l2;
+
+  const hl = h => h.active ? "(" + dispLabel(h) + ") ratio " + h.ratio.toFixed(2) + (h.pinched ? " PINCH" : "") : "not seen";
+  const m = (hands[0].active && hands[1].active) ? twoMetrics() : null;
+  statsEl.textContent =
+    "Physics:      " + (physicsReady ? (physicsOn ? "ON" : "OFF") : (physicsFailed ? "unavailable" : "loading")) + "  Gravity: " + (gravityOn ? "ON" : "OFF") + "\n" +
+    "Hand tracking: " + (handOn ? "ON" : "OFF") + "  (" + activeDelegate + ", max " + $("handsSel").value + " hands)\n" +
+    "Detections:   " + detFps.toFixed(1) + " per second\n" +
+    "Inference:    " + inferMs.toFixed(1) + " ms (avg " + avgMs.toFixed(1) + ")\n" +
+    "Render:       " + renderFps.toFixed(0) + " fps\n" +
+    "Hand 1:       " + hl(hands[0]) + "\n" +
+    "Hand 2:       " + hl(hands[1]) + "\n" +
+    "Palm distance:" + (m ? " " + m.dist.toFixed(2) : " -") + (two.active ? "  (start " + two.d0.toFixed(2) + ")" : "") + "\n" +
+    "Scale limits: " + SCALE_MIN + " to " + SCALE_MAX + "\n" +
+    "Objects:      " + registry.size + "   (draw calls " + renderer.info.render.calls + ", triangles " + renderer.info.render.triangles + ")\n" +
+    "Video:        " + video.videoWidth + " x " + video.videoHeight;
+}
+
+/* ---------- START-UP: initialize physics and restore the last explicitly saved v0.8 scene ---------- */
+initPhysics();
+(async () => {
+  try {
+    const saved = readStoredScene();
+    if (saved) {
+      $("saveStatus").textContent = "Restoring saved scene from this device...";
+      await restoreScene(saved, "Saved");
+    } else addModel("duck");
+  } catch (e) {
+    $("saveStatus").textContent = "Saved scene could not be restored: " + e.message;
+    addModel("duck");
+  }
+  updateList();
+})();
+requestAnimationFrame(frame);
+</script>
+</body>
+</html>
